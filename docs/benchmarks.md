@@ -1,6 +1,7 @@
 # Benchmarks
 
-Seven experiments, from a laptop to a 50M-row table on a Ray cluster. Unless noted:
+Eight experiments, from a laptop to a 50M-row table on a Ray cluster, and a GPU
+index build on one machine. Unless noted:
 k = 10, L2 distance, and recall@10 against **exact** search over the same rows and
 the same filter. Raw results are in `bench/results/`.
 
@@ -255,8 +256,59 @@ Every Puffin result is within the spread of the two footer runs, so the extra
 object read isn't measurable at this scale. The index blob is one ranged read
 per file either way, and the two Puffin footers are read once per query on the
 driver. Recall@10 was 1.00 in all 36 queries, and footer and Puffin returned
-identical top-k in 12 of 12. The workers had no storage credentials of their own:
+  identical top-k in 12 of 12. The workers had no storage credentials of their own:
 the table's FileIO travelled inside each task.
+
+## 8. GPU index build (cuVS), 50M rows on one machine
+
+```bash
+python bench/gpu_build_bench.py make    --out /data/staging --files 250
+NUMPY_MADVISE_HUGEPAGE=0 numactl -N 0 --preferred=0 \
+python bench/gpu_build_bench.py build   --staging '/data/staging/*.parquet' --warehouse /data/wh \
+    --cpus 40 --gpus 1 --json bench/results/gpu_build_50m.json
+python bench/gpu_build_bench.py quality --file /data/staging/part-0003.parquet \
+    --json bench/results/gpu_build_quality.json
+```
+
+Synthetic rows shaped like §6: 250 files × 200k rows × 384-dim unit vectors (a
+mixture of 20k topics), an 800-byte text column, and `customer_id` in 5 bands.
+One machine, local NVMe, a local Ray cluster of 40 CPUs (+ 1 H100 NVL for the
+GPU run), one task per file with 2 CPUs, so 20 files at a time. The writer
+settings are §6's: 256 clusters, cluster sort, 512-row groups, zstd, Puffin.
+The only difference between the two runs is `gpu=True` (`--gpu`).
+
+| | CPU k-means (NumPy) | GPU k-means (cuVS) |
+|---|---|---|
+| 250-file rebuild, wall time | 485 s | **180 s** (2.7× faster) |
+| index stage per file, median | 32 s | 8 s |
+| read / upload per file, median | 1 s / 0 s | 1 s / 0 s |
+| recall@10 over 50M rows, nprobe 32, 20 queries | 0.965 | 0.98 |
+
+Index quality on one 200k-row file (`quality`: recall@10 inside the file, 200
+queries, no I/O):
+
+| k-means | build | nprobe 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|
+| CPU, 65,536-row sample (CPU default) | 20.0 s | 0.663 | 0.756 | 0.835 | 0.898 |
+| GPU, same 65,536-row sample | 0.20 s | 0.668 | 0.758 | 0.838 | 0.906 |
+| GPU, all rows (GPU default) | 0.21 s | 0.759 | 0.817 | 0.884 | 0.919 |
+
+* **cuVS is a drop-in.** On the same training sample it gives the same recall,
+  about 100× faster. Training on every row costs the GPU nothing extra and gives
+  tighter clusters: GPU nprobe 16 matches CPU nprobe 32, so probes read about
+  half the vector bytes for the same recall. That is the GPU default.
+* **The GPU part is now small.** k-means plus the assignment takes 0.2–0.3 s per
+  file. Most of the remaining 8 s is CPU work the GPU doesn't touch: the cluster
+  sort, Parquet encoding and zstd. That's about 2 s for one file alone, and more
+  with 20 tasks sharing 40 CPUs and one GPU. Those stages are the next thing to
+  speed up.
+* **CPU baseline.** On this host one NUMA node's memory was nearly full of page
+  cache, and NumPy's default hugepage `madvise` then stalled CPU k-means 10–20×
+  in memory compaction. Both runs therefore used `NUMPY_MADVISE_HUGEPAGE=0` and
+  NUMA pinning.
+* The JSON also records each table's query latency (35 s and 37 s median). Those
+  numbers aren't comparable: other GPU jobs ran during the GPU table's queries.
+  The two tables share a layout, so they read the same bytes at the same nprobe.
 
 ---
 

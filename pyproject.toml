@@ -19,6 +19,8 @@ dependencies = [
 [project.optional-dependencies]
 ray = ["daft[ray]==0.7.26", "ray[default,data,client]==2.59.1"]
 embed = ["sentence-transformers>=3"]
+# GPU index build (lakehouse_ann/gpu.py), CUDA 13. For CUDA 12: cuvs-cu12, cupy-cuda12x.
+gpu = ["cuvs-cu13==26.10.0", "cupy-cuda13x==14.2.0"]
 test = ["pytest>=8"]
 all = ["lakehouse-ann[ray,embed,test]"]
 

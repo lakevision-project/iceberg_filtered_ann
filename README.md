@@ -113,6 +113,9 @@ Already have a table? Index it **in place**, without rewriting any data file:
 python -m lakehouse_ann.write attach --catalog prod --table vec.docs --column embedding [--ray]
 ```
 
+Both commands take `--gpu` to build the indexes with NVIDIA cuVS (`pip install -e '.[gpu]'`;
+2.7× faster on a 50M-row rebuild, same format). See [docs/cuvs.md](docs/cuvs.md).
+
 The same API
 is available from Python (`lakehouse_ann.write.write_indexed_table`,
 `lakehouse_ann.embed.embed_text`). See [docs/writing.md](docs/writing.md) and
@@ -153,18 +156,18 @@ its own is in [docs/why-daft.md](docs/why-daft.md).
 
 The index itself is engine-neutral: every file stays plain Parquet. For what
 Spark, Trino, DuckDB or any other engine would add to search it fast, see
-[docs/other-engines.md](docs/other-engines.md). For where GPU acceleration with NVIDIA
-cuVS could fit (index builds, compressed codes, batched filtered search), see
+[docs/other-engines.md](docs/other-engines.md). For GPU acceleration with NVIDIA
+cuVS (index builds, implemented; compressed codes and batched filtered search, proposed), see
 [docs/cuvs.md](docs/cuvs.md).
 
 ## Quick start
 
 ```bash
 python -m venv .venv && . .venv/bin/activate
-pip install -e ".[test]"          # core; add ,ray and/or ,embed for those modes
+pip install -e ".[test]"          # core; add ,ray and/or ,embed and/or ,gpu for those modes
 python bench/make_data.py --out data          # synthetic 1M x 128, ~1 min
 python bench/iceberg_demo.py                  # local SQLite catalog + the pyiceberg demo
-pytest -q                                     # 44 tests, no network (data-dependent ones skip without the two steps above)
+pytest -q                                     # 54 tests, no network (data-dependent ones skip without the two steps above, GPU ones without cuVS)
 python examples/01_pyiceberg.py               # ... 02_daft, 03_sql, 04_ray
 examples/write_local.sh                       # embed -> index -> register -> query
 ```
@@ -178,14 +181,14 @@ Kubernetes, see [deploy/kubernetes](deploy/kubernetes/README.md).
 ```
 lakehouse_ann/   format.py              IFVI/IFVR index blobs
                  puffin.py  footer.py   where they live: Puffin files (default) or the Parquet footer
-                 build.py               k-means, cluster-sort, write one indexed file
+                 build.py   gpu.py      k-means (NumPy or cuVS), cluster-sort, write one indexed file
                  search.py              per-file kernel: filter → plan → fetch → score → project
                  iceberg.py             (i)   pyiceberg-only vector_search
                  source.py              (ii)  Daft DataSource over a glob of indexed files
                  iceberg_sql.py         (ii)/(iii)/(iv)  Daft DataSource planned by pyiceberg, ann_sql
                  embed.py  write.py     write path: embed, index, register, attach (local or Ray)
 examples/        one script per query mode, write-path scripts, remote catalog
-bench/           synthetic data, local benchmarks, SQL demo, Ray benchmark, results/*.json
+bench/           synthetic data, local benchmarks, SQL demo, Ray benchmark, GPU build benchmark, results/*.json
 deploy/          Ray on Kubernetes: manifest, deploy script, Dockerfile
 docs/            design, querying, writing, benchmarks, why Daft, other engines, cuVS
 tests/           format, footer, kernel, writer, all front ends, write path

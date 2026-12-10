@@ -2,47 +2,73 @@
 
 [cuVS](https://github.com/rapidsai/cuvs) is NVIDIA's GPU library for vector
 search and clustering (k-means, IVF-Flat, IVF-PQ, CAGRA, brute force). This
-page describes where it could plug into lakehouse-ann. **None of it is
-implemented yet**: every measurement in this repository is CPU-only, and the
-cuVS capabilities named below are our understanding of the library, to be
-checked against the version you use.
+page describes where it plugs into lakehouse-ann. **§1 (GPU index build) is
+implemented and measured** on one 4 × H100 NVL machine with cuVS 26.10
+([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine));
+§2–§4 are still proposals.
 
 The short version: the index *format* stays engine- and hardware-neutral
-([other engines](other-engines.md)). cuVS is a fast way to **build** those
-indexes and to **search** them where GPUs are available.
+([other engines](other-engines.md)). A GPU-built index is the same IFVI blob a
+CPU build writes, so nothing on the read path needs a GPU. cuVS is a fast way
+to **build** those indexes, and could **search** them where GPUs are available.
 
-## Where the time goes today
+```bash
+pip install -e '.[gpu]'            # cuvs-cu13 26.10 + cupy-cuda13x (CUDA 13; see requirements-gpu.txt)
+python -m lakehouse_ann.write index  ... --gpu
+python -m lakehouse_ann.write attach ... --gpu
+```
+
+## Where the time goes
 
 | stage | what happens | where the cost is |
 |---|---|---|
 | write: embed | text → vectors in a Daft class UDF | already on GPU when available (`embed --gpus`) |
-| write: build index | k-means per data file, assign rows, sort rows by cluster | about 35–45 s of each file's 45–60 s on CPU; 10.7 min for a 50M-row, 250-file rebuild on 5 × 8 vCPU ([writing](writing.md#scale-reference)) |
+| write: build index | k-means per data file, assign rows, sort rows by cluster | CPU: 32 s of a file's index stage, 485 s for a 250-file, 50M-row rebuild on 40 CPUs. **GPU: 8 s and 180 s**, of which k-means and assignment are 0.2–0.3 s ([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine)) |
 | query: plan and prune | Iceberg metadata drops files by predicate | small |
 | query: probe and fetch | masked posting lists, then candidate vectors from object storage | most of the bytes: ~85% of the 52 MB read for an unfiltered 1M query are candidate vectors |
 | query: score | L2 over candidates, per-file top-k, merge | small for one query |
 
 Queries are bandwidth-bound on object storage, and index builds are
-compute-bound. The four opportunities below target those two costs.
+compute-bound. §1 targets the second cost; §2–§4 the first.
 
 ## 1. Build indexes on GPU
 
-*Low effort, no format change.*
+*Implemented: `--gpu` on `write index` and `write attach`
+(`gpu=True` in `write_indexed_table`, `attach_indexes`, `build.build_blob`).
+No format change.*
 
 The per-file index is IVF-Flat in all but name: k-means centroids plus posting
 lists of row positions ([design §1](design.md#1-an-indexed-parquet-file)).
-cuVS k-means, or its IVF-Flat build, could compute the centroids and the
-row-to-cluster assignment on GPU. `lakehouse_ann.build` would then serialize
-them into the same IFVI blob, so readers see no difference.
+`lakehouse_ann/gpu.py` replaces `build.kmeans` and `build.assign`:
 
-* Embedding already runs on GPU in the same pipeline, so embedding and indexing
-  could share one GPU pass per file.
-* On Ray this is a `num_gpus` setting on the index task
-  (`lakehouse_ann.write.index_one` / `attach_one`).
-* Open question: the best call pattern for many independent builds of
-  100k–300k vectors each, one call per file or batched.
+* **k-means**: `cuvs.cluster.kmeans.fit` (k-means++ seeding, 20 iterations),
+  trained on up to 2²⁰ rows, which is every row of a file at the recommended
+  sizes. CPU k-means trains on a 65,536-row sample.
+* **assignment**: a CuPy float32 GEMM + argmin over all rows, not
+  `kmeans.predict` (below).
+* Everything after (cluster sort, IFVI serialization, Parquet, Puffin) is the
+  CPU code path, so readers can't tell the difference.
+* **On Ray**, each index task requests `--gpus-per-task` GPUs (default 0.1). A
+  task holds its share for its whole read/index/upload, so the share should be
+  small enough that GPUs never limit concurrency. This is coded and tested on a
+  single-node Ray cluster; a multi-node GPU cluster has not been tried.
 
-A natural interface is a `--gpu` option on `write index` and `write attach`
-that swaps `build.kmeans` / `build.assign` for their cuVS equivalents.
+Measured on the 50M-row rebuild ([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine)):
+485 s → **180 s** wall time (2.7×), k-means 20 s → 0.2 s per file. Trained on the
+same sample, cuVS and NumPy give the same recall; training on all rows gives
+tighter clusters (GPU nprobe 16 ≈ CPU nprobe 32). What is left of the 8-second
+index stage is the CPU-side sort, Parquet encode and zstd.
+
+What we learned about cuVS 26.10 along the way:
+
+* `kmeans.fit` takes no seed, so two GPU builds of the same file differ
+  slightly. Results are correct either way; tests compare quality, not bits.
+* `KMeansParams(tol=0)` is rejected; a tiny `tol` keeps the iteration cap as
+  the stopping rule.
+* `kmeans.predict` can put a row in a slightly farther cluster depending on
+  which other rows share the call, so assignment is a plain GEMM.
+* Many independent builds of 200k rows each are fine as one `fit` per file:
+  0.2 s for 200k × 384 on an H100, small next to the file's I/O.
 
 ## 2. Compressed codes as a Puffin blob
 
@@ -71,10 +97,12 @@ documented, so that CPU-only readers can score them too.
 
 *Medium effort; pays for batches of queries.*
 
-As we understand it, cuVS search accepts a **bitset prefilter**, and candidates
-outside it are skipped. The per-file row mask we already build from the
-predicate and the deleted positions is that bitset, so filter-during-ranking
-([design §3](design.md#3-why-filter-during-ranking)) maps directly onto it.
+The per-file row mask we already build from the predicate and the deleted
+positions is a bitset, so filter-during-ranking
+([design §3](design.md#3-why-filter-during-ranking)) maps onto cuVS filtered
+search. In the cuVS 26.10 Python API, `ivf_flat.search` and `cagra.search`
+take `filter=` (a bitset), `brute_force.search` takes `prefilter=`, and
+`ivf_pq.search` takes no filter.
 
 Where a GPU helps:
 
@@ -114,18 +142,18 @@ implementation of the same per-file kernel.
 
 ## Open questions for the cuVS project
 
-1. For many independent indexes of 100k–300k vectors, what is the most efficient
-   build path: one call per file, or batched builds?
-2. Is there, or could there be, a stable, documented serialization for IVF-PQ
+1. A `seed` for `kmeans.fit`, for reproducible index builds.
+2. `kmeans.predict` results that don't depend on which rows share the call.
+3. Is there, or could there be, a stable, documented serialization for IVF-PQ
    codebooks and codes that CPU readers could implement?
-3. Which index types support bitset prefilters, and how does performance hold
-   at 0.1–1% selectivity?
-4. Can a batch of queries be searched across many small indexes in one launch,
-   each with its own filter bitset?
+4. A filter argument for `ivf_pq.search` in Python, like `ivf_flat` and `cagra`;
+   and how filtered search holds up at 0.1–1% selectivity.
+5. Searching a batch of queries across many small indexes in one launch, each
+   with its own filter bitset.
 
-## Suggested order
+## Status and next steps
 
-1. GPU index build (§1), measured on the 50M-row rebuild.
+1. GPU index build (§1): done, measured on the 50M-row rebuild.
 2. IVF-PQ codes in Puffin (§2), measuring bytes, latency and recall against the
    current layout.
 3. Batched filtered scoring (§3), if batch workloads matter.
