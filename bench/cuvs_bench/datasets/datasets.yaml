@@ -12,3 +12,12 @@
   groundtruth_neighbors_file: laion-10M-768-image/groundtruth.neighbors.ibin
   dims: 768
   distance: euclidean
+
+- name: laion-10M-768-image-throughput
+  # The same queries and ground truth, for throughput-mode runs: cuVS Bench
+  # names result files by algorithm, group, k and batch size, not by mode, so
+  # each mode gets its own result directory.
+  query_file: laion-10M-768-image/query.fbin
+  groundtruth_neighbors_file: laion-10M-768-image/groundtruth.neighbors.ibin
+  dims: 768
+  distance: euclidean

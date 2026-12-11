@@ -11,12 +11,20 @@ Elasticsearch backends plug in:
   build   write_indexed_table: an Iceberg table on object storage with a
           Puffin IVF index per data file.
           Build time is the whole write: read, k-means, Parquet + Puffin, upload.
-  search  vector_search, one query at a time (batch size 1). QPS is queries
-          over the summed per-query wall time; latency is per query. Each
-          point also records the bytes and requests a query makes.
+  search  `search: cpu` (default): vector_search, reading object storage for
+          every query (a batch is its queries one after another); each point
+          also records the bytes and requests a query makes.
+          `search: gpu`: lakehouse_ann.gpu_search.GpuIndex, the table loaded
+          into GPU memory once (load time reported apart), one search_batch
+          per batch.
+          Both run cuVS Bench's search loop (_run): -m latency times batches
+          on one thread; -m throughput runs -t threads that pipeline batches
+          and reports queries over the end-to-end time. Latency is the time
+          of a batch.
 
-Algorithms are algos/lakehouse*.yaml (`gpu:` picks the k-means engine;
-`constraints:` names build / search checks as in cuVS Bench, e.g.
+Algorithms are algos/lakehouse*.yaml (`gpu:` picks the k-means engine,
+`search:` the search engine, `table_from:` searches another algorithm's
+tables; `constraints:` names build / search checks as in cuVS Bench, e.g.
 lakehouse_ivf_search below), datasets are datasets/datasets.yaml; the
 backend's own settings (catalog, object store, staged source files) come from
 --backend-config:
@@ -26,6 +34,10 @@ backend's own settings (catalog, object store, staged source files) come from
     python bench/cuvs_bench/lakehouse.py run --backend-config backend.yaml \\
         --dataset laion-10M-768-image --dataset-path /data/cuvs_bench \\
         --algorithms lakehouse_ivf_flat_cuvs --groups base -k 10 -bs 1 -m latency --build --search
+    python bench/cuvs_bench/lakehouse.py run --backend-config backend.yaml \\
+        --dataset laion-10M-768-image-throughput --dataset-path /data/cuvs_bench \\
+        --algorithms lakehouse_ivf_flat_cuvs_gpu_search --groups base -k 10 -bs 10 \\
+        -m throughput -t 1:8 --search
     python bench/cuvs_bench/lakehouse.py plot --dataset laion-10M-768-image \\
         --dataset-path /data/cuvs_bench --output-filepath plots -k 10 -bs 1 --mode throughput
     python bench/cuvs_bench/lakehouse.py summary --dataset laion-10M-768-image \\
@@ -42,12 +54,14 @@ from __future__ import annotations
 
 import argparse
 import collections
+import functools
 import glob
 import importlib
 import json
 import math
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -115,7 +129,8 @@ class LakehouseConfigLoader(ConfigLoader):
             for group, group_conf in conf.get("groups", {}).items():
                 if group in groups:
                     found.append((conf["name"], group, group_conf,
-                                  {"gpu": bool(conf.get("gpu")), "constraints": conf.get("constraints", {})}))
+                                  {"gpu": bool(conf.get("gpu")), "constraints": conf.get("constraints", {}),
+                                   "search": conf.get("search", "cpu"), "table_from": conf.get("table_from")}))
         return found
 
     def _build_benchmark_configs(self, dataset_config, dataset_conf, dataset, dataset_path,
@@ -138,11 +153,16 @@ class LakehouseConfigLoader(ConfigLoader):
                 if len(points) < len(searches):
                     print(f"[lakehouse] {name}: {len(searches) - len(points)} of {len(searches)} search "
                           f"points skipped by the search constraint", flush=True)
+                index_dir = os.path.join(dataset_path, dataset, "index")
+                built = name if not meta["table_from"] else ".".join(
+                    [meta["table_from"]] + [f"{k}{v}" for k, v in build.items()])
                 index = IndexConfig(name=name, algo=algo, build_param=build, search_params=points,
-                                    file=os.path.join(dataset_path, dataset, "index", name))
+                                    file=os.path.join(index_dir, name))
                 configs.append(BenchmarkConfig(indexes=[index], backend_config={
                     "name": name, "algo": algo, "group": group, "gpu": meta["gpu"],
-                    "table": f"{namespace}.{name.replace('.', '_')}", **settings}))
+                    "search": meta["search"], "table_from": meta["table_from"],
+                    "record": os.path.join(index_dir, built + ".json"),
+                    "table": f"{namespace}.{built.replace('.', '_')}", **settings}))
         return configs
 
 
@@ -174,9 +194,13 @@ class LakehouseBackend(BenchmarkBackend):
             print(f"[lakehouse] would build {table} with {params}, gpu={self.config['gpu']}")
             return BuildResult(index_path=index.name, build_time_seconds=0.0, index_size_bytes=0,
                                algorithm=self.algo, build_params=params, metadata=meta)
-        record = index.file + ".json"
+        record = self.config["record"]
         cat = self._catalog()
-        if not force and os.path.exists(record) and cat.table_exists(table):
+        borrowed = self.config.get("table_from")
+        if borrowed and not (os.path.exists(record) and cat.table_exists(table)):
+            raise RuntimeError(f"{index.name} searches the tables of {borrowed}: build that first "
+                               f"({record} or {table} is missing)")
+        if (borrowed or not force) and os.path.exists(record) and cat.table_exists(table):
             with open(record) as f:
                 done = json.load(f)
             print(f"[lakehouse] {index.name}: built before in {done['build_time_seconds']:.0f}s, "
@@ -219,69 +243,238 @@ class LakehouseBackend(BenchmarkBackend):
 
     def search(self, dataset, indexes, k, batch_size=1, mode="latency", force=False,
                search_threads=None, dry_run=False) -> list[SearchResult]:
-        if batch_size != 1:
-            raise ValueError("the lakehouse reader answers one query at a time: run with -bs 1")
         index = indexes[0]
         meta = {"group": self.config["group"], "index_name": index.name}
         params = index.search_params or [{}]
+        threads = _thread_counts(search_threads, mode)
         if dry_run:
             return [SearchResult(neighbors=np.zeros((0, k), np.int64), distances=np.zeros((0, k), np.float32),
                                  search_time_ms=0.0, queries_per_second=0.0, recall=0.0, algorithm=self.algo,
-                                 search_params=[p], metadata={**meta, "dry_run": True}) for p in params]
+                                 search_params=[p], metadata={**meta, "threads": t, "dry_run": True})
+                    for p in params for t in threads]
         Q = dataset.query_vectors
+        if batch_size < 1 or len(Q) % batch_size:
+            raise ValueError(f"batch size {batch_size} must divide the {len(Q)} queries, "
+                             f"so that every query is scored")
         cache_dir = index.file + ".search"
         os.makedirs(cache_dir, exist_ok=True)
-        tbl = None
-        results = []
-        for p in params:
-            key = ".".join(f"{name}{value}" for name, value in p.items()) or "default"
-            cache = os.path.join(cache_dir, f"k{k}.n{len(Q)}.{key}.npz")
-            if force or not os.path.exists(cache):
-                if tbl is None:
-                    tbl = self._catalog().load_table(self.config["table"])
-                self._measure(tbl, Q, k, p, cache)
-            z = np.load(cache)
-            times, info = z["times"], json.loads(str(z["info"]))
-            total = float(times.sum())
-            ms = np.percentile(times, [50, 95, 99]) * 1e3
-            print(f"[lakehouse] {index.name} {p}: {len(Q) / total:.3f} QPS, p50 {ms[0]:.0f} ms, "
-                  f"{info['total_bytes'] / 1e6:.1f} MB and {info['total_requests']} requests per query",
-                  flush=True)
-            results.append(SearchResult(
-                neighbors=z["neighbors"], distances=z["distances"], search_time_ms=total * 1e3,
-                queries_per_second=len(Q) / total, recall=0.0, algorithm=self.algo, search_params=[p],
-                latency_percentiles={"p50": ms[0], "p95": ms[1], "p99": ms[2]},
-                metadata={**meta, "latency_seconds": total / len(Q), "p50_ms": round(ms[0], 1),
-                          "p95_ms": round(ms[1], 1), **info}))
+        searcher, results = None, []
+        try:
+            for p in params:
+                key = ".".join(f"{name}{value}" for name, value in p.items()) or "default"
+                for t in threads:
+                    # Latency mode at batch size 1 keeps the name of the original
+                    # one-query-at-a-time cache, which measured the same thing.
+                    run = "" if (mode, batch_size, t) == ("latency", 1, 1) else f"{mode}.bs{batch_size}.t{t}."
+                    cache = os.path.join(cache_dir, f"k{k}.n{len(Q)}.{run}{key}.npz")
+                    if force or not os.path.exists(cache):
+                        if searcher is None:
+                            searcher = self._searcher()
+                        _measure(searcher, Q, k, p, batch_size, t, cache)
+                    results.append(self._result(cache, index.name, p, batch_size, meta))
+        finally:
+            if searcher is not None:
+                searcher.close()
         return results
 
-    def _measure(self, tbl, Q, k, params, cache):
-        from lakehouse_ann.iceberg import vector_search
-        from lakehouse_ann.search import STATS
-        kw = {"k": k, "selected_fields": ("id",), **params}
-        vector_search(tbl, self.column, Q[0], **kw)                    # warm-up
-        neighbors = np.full((len(Q), k), -1, np.int64)
-        distances = np.full((len(Q), k), np.inf, np.float32)
-        times = np.zeros(len(Q))
-        tot = collections.Counter()
-        for i, q in enumerate(Q):
-            STATS.clear()
+    def _searcher(self):
+        tbl = self._catalog().load_table(self.config["table"])
+        if self.config.get("search") == "gpu":
+            return _GpuSearcher(tbl, self.column)
+        return _CpuSearcher(tbl, self.column)
+
+    def _result(self, cache, name, p, batch_size, meta) -> SearchResult:
+        z = np.load(cache)
+        times, info = z["times"], json.loads(str(z["info"]))
+        spans = z["spans"] if "spans" in z.files else np.array([times.sum()])
+        latency = float(spans.sum()) / len(times)                 # per batch, as seen by each thread
+        qps = len(times) * batch_size / float(spans.mean())
+        ms = np.percentile(times, [50, 95, 99]) * 1e3
+        info.setdefault("threads", 1)
+        io = (f", {info['total_bytes'] / 1e6:.1f} MB and {info['total_requests']} requests per query"
+              if "total_bytes" in info else "")
+        print(f"[lakehouse] {name} {p} threads {info['threads']}: {qps:.3f} QPS, "
+              f"latency {latency * 1e3:.1f} ms{io}", flush=True)
+        return SearchResult(
+            neighbors=z["neighbors"], distances=z["distances"], search_time_ms=float(spans.mean()) * 1e3,
+            queries_per_second=qps, recall=0.0, algorithm=self.algo, search_params=[p],
+            latency_percentiles={"p50": ms[0], "p95": ms[1], "p99": ms[2]},
+            metadata={**meta, "latency_seconds": latency, "p50_ms": round(ms[0], 2),
+                      "p95_ms": round(ms[1], 2), **info})
+
+
+WARMUP_SECONDS = 1.0      # cuVS Bench's --warmup-time default
+MIN_SECONDS = 0.5         # Google Benchmark's minimum measured time, which cuVS Bench keeps
+
+
+def _thread_counts(spec, mode: str) -> list[int]:
+    """cuVS Bench's -t/--search-threads: `n` or `min:max`, run at min, the powers
+    of two between, and max (Google Benchmark's ThreadRange); by default 1 to
+    the hardware thread count. Latency mode always runs one thread."""
+    if mode == "latency":
+        return [1]
+    lo, _, hi = str(spec or f"1:{os.cpu_count() or 1}").partition(":")
+    lo, hi = int(lo), int(hi or lo)
+    out, t = [], lo
+    while t < hi:
+        out.append(t)
+        t *= 2
+    return out + [hi]
+
+
+def _run(search, Q, k, bs, threads, warmup=WARMUP_SECONDS, min_seconds=MIN_SECONDS, on_run=None):
+    """cuVS Bench's search loop (cpp/bench/ann/src/common/benchmark.hpp).
+
+    `threads` threads each search batches of `bs` queries: thread t starts at
+    batch t and steps `threads` batches at a time, wrapping around the query
+    set (`bs` divides it). The loop runs for `warmup` seconds, then
+    is timed; like Google Benchmark, a run shorter than `min_seconds` is redone
+    with more iterations. Each run here answers every query at least once, so
+    recall covers the whole query set (cuVS Bench scores the rows a run
+    reached, which can be fewer when one batch outlasts `min_seconds`).
+
+    search(t, batch) -> (ids, distances) for thread t. Returns neighbors,
+    distances, every batch's seconds, each thread's seconds, and the
+    iterations per thread of the last run."""
+    from concurrent.futures import ThreadPoolExecutor
+    qs = len(Q)
+    neighbors = np.full((qs, k), -1, np.int64)
+    distances = np.full((qs, k), np.inf, np.float32)
+
+    def go(iters):
+        barrier = threading.Barrier(threads)
+        times = [[] for _ in range(threads)]
+        spans = [0.0] * threads
+
+        def work(t):
+            off = (t * bs) % qs
+            barrier.wait()
             t0 = time.perf_counter()
-            r = vector_search(tbl, self.column, q, **kw)
-            times[i] = time.perf_counter() - t0
-            neighbors[i, :r.num_rows] = r["id"].to_numpy()
-            distances[i, :r.num_rows] = r["_distance"].to_numpy()
-            for s in STATS:
-                tot.update(index_bytes=s.index_bytes, index_requests=s.index_requests,
-                           vector_bytes=s.vector_bytes_read, vector_requests=s.vector_requests,
-                           candidates=s.candidates)
-        info = {name: round(tot[name] / len(Q)) for name in
+            for _ in range(iters):
+                b0 = time.perf_counter()
+                ids, dist = search(t, Q[off:off + bs])
+                times[t].append(time.perf_counter() - b0)
+                neighbors[off:off + bs, :ids.shape[1]] = ids
+                distances[off:off + bs, :dist.shape[1]] = dist
+                off = (off + threads * bs) % qs
+            spans[t] = time.perf_counter() - t0
+
+        with ThreadPoolExecutor(threads) as ex:
+            for f in [ex.submit(work, t) for t in range(threads)]:
+                f.result()
+        return np.concatenate([np.asarray(x) for x in times]), np.asarray(spans)
+
+    t0 = time.perf_counter()
+    while time.perf_counter() - t0 < warmup:
+        go(1)
+    iters = -(-(qs // bs) // threads)
+    while True:
+        if on_run:
+            on_run()
+        times, spans = go(iters)
+        seconds = float(spans.mean())
+        if seconds >= min_seconds:
+            return neighbors, distances, times, spans, iters
+        grow = min_seconds * 1.4 / max(seconds, 1e-9) if seconds / min_seconds > 0.1 else 10.0
+        iters = max(int(grow * iters), iters + 1)
+
+
+def _measure(searcher, Q, k, params, bs, threads, cache):
+    searcher.prepare(k, params, threads)
+    neighbors, distances, times, spans, iters = _run(searcher, Q, k, bs, threads, on_run=searcher.reset)
+    info = {"threads": threads, "iterations": iters, **searcher.stats(len(times) * bs)}
+    tmp = cache[:-4] + ".tmp.npz"
+    np.savez(tmp, neighbors=neighbors, distances=distances, times=times, spans=spans, info=json.dumps(info))
+    os.replace(tmp, cache)
+
+
+class _CpuSearcher:
+    """iceberg.vector_search: one query after another within a batch, reading
+    object storage. stats() is the bytes and requests per query."""
+
+    def __init__(self, tbl, column):
+        self.tbl, self.column = tbl, column
+
+    def prepare(self, k, params, threads):
+        self.kw = {"k": k, "selected_fields": ("id",), **params}
+
+    def __call__(self, t, batch):
+        from lakehouse_ann.iceberg import vector_search
+        k = self.kw["k"]
+        ids = np.full((len(batch), k), -1, np.int64)
+        dist = np.full((len(batch), k), np.inf, np.float32)
+        for i, q in enumerate(batch):
+            r = vector_search(self.tbl, self.column, q, **self.kw)
+            ids[i, :r.num_rows] = r["id"].to_numpy()
+            dist[i, :r.num_rows] = r["_distance"].to_numpy()
+        return ids, dist
+
+    def reset(self):
+        from lakehouse_ann.search import STATS
+        STATS.clear()
+
+    def stats(self, queries):
+        from lakehouse_ann.search import STATS
+        tot = collections.Counter()
+        for s in list(STATS):
+            tot.update(index_bytes=s.index_bytes, index_requests=s.index_requests,
+                       vector_bytes=s.vector_bytes_read, vector_requests=s.vector_requests,
+                       candidates=s.candidates)
+        info = {name: round(tot[name] / queries) for name in
                 ("index_bytes", "index_requests", "vector_bytes", "vector_requests", "candidates")}
         info["total_bytes"] = info["index_bytes"] + info["vector_bytes"]
         info["total_requests"] = info["index_requests"] + info["vector_requests"]
-        tmp = cache[:-4] + ".tmp.npz"
-        np.savez(tmp, neighbors=neighbors, distances=distances, times=times, info=json.dumps(info))
-        os.replace(tmp, cache)
+        return info
+
+    def close(self):
+        pass
+
+
+@functools.cache
+def _rmm_pool():
+    """An RMM pool as the device memory resource, as cuVS Bench sets for its cuVS algorithms."""
+    import rmm
+    rmm.mr.set_current_device_resource(
+        rmm.mr.PoolMemoryResource(rmm.mr.CudaMemoryResource(), initial_pool_size=2 << 30))
+
+
+class _GpuSearcher:
+    """lakehouse_ann.gpu_search.GpuIndex: the table loaded into GPU memory once
+    (timed, reported as load_s and load_GB), then every batch is one
+    search_batch on the thread's own CUDA stream, as cuVS Bench gives each
+    benchmark thread a stream. Queries read no object storage."""
+
+    def __init__(self, tbl, column):
+        import cupy as cp
+
+        from lakehouse_ann.gpu_search import GpuIndex
+        _rmm_pool()
+        self.cp = cp
+        self.streams = []
+        self.gi = GpuIndex.load(tbl, column, columns=("id",), file_workers=8)
+        self.ids = self.gi.columns["id"].to_numpy()
+        print(f"[lakehouse] {'.'.join(tbl.name())}: {self.gi.n_rows:,} rows in GPU memory, loaded in "
+              f"{self.gi.load_seconds:.1f}s ({self.gi.bytes_read / 1e9:.1f} GB read)", flush=True)
+
+    def prepare(self, k, params, threads):
+        self.k, self.nprobe = k, params.get("nprobe", 8)
+        while len(self.streams) < threads:
+            self.streams.append(self.cp.cuda.Stream(non_blocking=True))
+
+    def __call__(self, t, batch):
+        dist, pos = self.gi.search_batch(batch, self.k, self.nprobe, stream=self.streams[t])
+        return np.where(pos >= 0, self.ids[np.maximum(pos, 0)], -1), dist
+
+    def reset(self):
+        pass
+
+    def stats(self, queries):
+        return {"load_s": round(self.gi.load_seconds, 1), "load_GB": round(self.gi.bytes_read / 1e9, 2)}
+
+    def close(self):
+        self.gi.close()
+        self.gi = None
+        self.cp.get_default_memory_pool().free_all_blocks()
 
 
 def register() -> None:
@@ -351,40 +544,66 @@ def cmd_prep(a) -> None:
 
 
 def cmd_summary(a) -> None:
-    """results.md: every build and search point, and the build plot's table: the
-    average build time of the Pareto-frontier points in each recall band."""
+    """results.md: the builds, every search point, and the plots' tables: the
+    average build time (build plot), QPS (throughput plot) and latency (latency
+    plot) of each algorithm's Pareto-frontier points in each recall band."""
     import pandas as pd
     root = os.path.join(a.dataset_path, a.dataset, "result")
-    builds = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(root, "build", "*.csv")))])
-    raw = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(root, "search", "*,raw.csv")))])
+
+    def frame(pattern):
+        files = sorted(glob.glob(os.path.join(root, pattern)))
+        return pd.concat([pd.read_csv(f) for f in files], ignore_index=True) if files else None
+
+    stem = f"*,k{a.count},bs{a.batch_size}"
+    builds, raw = frame("build/*.csv"), frame(f"search/{stem},raw.csv")
+    if raw is None:
+        sys.exit(f"no search results for k={a.count}, batch size {a.batch_size} in {root}")
     raw["n_clusters"] = raw["index_name"].str.extract(r"n_clusters(\d+)", expand=False).astype(int)
-    builds = builds.sort_values(["algo_name", "n_clusters"])
+    if "threads" not in raw:
+        raw["threads"] = 1
+    raw["threads"] = raw["threads"].fillna(1).astype(int)
     lines = [f"# {a.dataset}: lakehouse-ann on cuVS Bench", "",
-             f"k={a.count}, batch size 1, {a.queries_note}", "", "## Builds", "",
-             "| index | build s | files | rows | index MB | data GB |", "|---|---:|---:|---:|---:|---:|"]
-    for _, b in builds.iterrows():
-        lines.append(f"| {b['index_name']} | {b['time']:.0f} | {b['files']} | {b['rows']:,} | "
-                     f"{(b['ivf_bytes'] + b['runs_bytes']) / 1e6:.0f} | {b['data_bytes'] / 1e9:.1f} |")
-    params = ["n_clusters", "nprobe"]
+             f"k={a.count}, batch size {a.batch_size}, {a.queries_note}"]
+    if builds is not None:
+        builds = builds.sort_values(["algo_name", "n_clusters"])
+        lines += ["", "## Builds", "", "| index | build s | files | rows | index MB | data GB |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for _, b in builds.iterrows():
+            lines.append(f"| {b['index_name']} | {b['time']:.0f} | {b['files']} | {b['rows']:,} | "
+                         f"{(b['ivf_bytes'] + b['runs_bytes']) / 1e6:.0f} | {b['data_bytes'] / 1e9:.1f} |")
+    params = ["n_clusters", "nprobe", "threads"]
+
+    def num(r, col, fmt):
+        return "-" if col not in r or pd.isna(r[col]) else format(r[col] / (1e6 if col == "total_bytes" else 1), fmt)
+
     lines += ["", "## Search points", "", "| algorithm | " + " | ".join(params)
-              + " | recall@10 | QPS | p50 ms | MB/query | requests/query |",
-              "|---|" + "---:|" * (len(params) + 5)]
+              + " | recall@10 | QPS | latency ms | MB/query | requests/query | GPU load s |",
+              "|---|" + "---:|" * (len(params) + 6)]
     for _, r in raw.sort_values(["algo_name", *params]).iterrows():
         cells = ["" if pd.isna(r[c]) else str(int(r[c])) for c in params]
         lines.append(f"| {r['algo_name']} | " + " | ".join(cells)
-                     + f" | {r['recall']:.3f} | {r['throughput']:.3f} | {r['p50_ms']:.0f} | "
-                     f"{r['total_bytes'] / 1e6:.0f} | {r['total_requests']:.0f} |")
-    # create_plot_build: recall bands [0.8, 0.9), [0.9, 0.95), [0.95, 0.99), [0.99, 1].
-    front = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(root, "search", "*,throughput.csv")))])
-    build_s = builds.drop_duplicates(["algo_name", "index_name"]).set_index("index_name")["time"]
-    front["build_s"] = front["index_name"].map(build_s)
-    algos = sorted(front["algo_name"].unique())
+                     + f" | {r['recall']:.3f} | {r['throughput']:.3f} | {r['latency'] * 1e3:.1f} | "
+                     f"{num(r, 'total_bytes', '.0f')} | {num(r, 'total_requests', '.0f')} | {num(r, 'load_s', '.0f')} |")
+    # create_plot_build / create_plot_search: recall bands [0.8, 0.9), [0.9, 0.95), [0.95, 0.99), [0.99, 1].
     bands = ((0.8, 0.9, "80–90%"), (0.9, 0.95, "90–95%"), (0.95, 0.99, "95–99%"), (0.99, math.inf, "≥ 99%"))
-    lines += ["", "## Average build time within recall range (s)", "",
-              "| recall | " + " | ".join(algos) + " |", "|---|" + "---:|" * len(algos)]
-    for lo, hi, name in bands:
-        in_band = front[(front["recall"] >= lo) & (front["recall"] < hi)].groupby("algo_name")["build_s"].mean()
-        lines.append(f"| {name} | " + " | ".join(f"{in_band[x]:.0f}" if x in in_band else "-" for x in algos) + " |")
+
+    def band_table(title, front, col, fmt):
+        algos = sorted(front["algo_name"].unique())
+        lines.extend(["", f"## {title}", "", "| recall | " + " | ".join(algos) + " |",
+                      "|---|" + "---:|" * len(algos)])
+        for lo, hi, name in bands:
+            in_band = front[(front["recall"] >= lo) & (front["recall"] < hi)].groupby("algo_name")[col].mean()
+            lines.append(f"| {name} | " + " | ".join(format(in_band[x], fmt) if x in in_band else "-"
+                                                    for x in algos) + " |")
+
+    tput, lat = frame(f"search/{stem},throughput.csv"), frame(f"search/{stem},latency.csv")
+    if builds is not None:
+        build_s = builds.drop_duplicates(["algo_name", "index_name"]).set_index("index_name")["time"]
+        tput["build_s"] = tput["index_name"].map(build_s)
+        band_table("Average build time within recall range (s)", tput[tput["build_s"].notna()], "build_s", ".0f")
+    band_table("Average QPS within recall range (throughput plot)", tput, "throughput", ".1f")
+    lat["latency_ms"] = lat["latency"] * 1e3
+    band_table("Average latency within recall range, ms (latency plot)", lat, "latency_ms", ".1f")
     with open(a.out, "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"wrote {a.out}")
@@ -411,6 +630,7 @@ def main() -> None:
     s = sub.add_parser("summary", help="results.md from the result CSVs")
     s.add_argument("--out", required=True)
     s.add_argument("-k", "--count", type=int, default=10)
+    s.add_argument("-bs", "--batch-size", type=int, default=1)
     s.add_argument("--queries-note", default="")
     for x in (p, s):
         x.add_argument("--dataset", required=True)

@@ -1,0 +1,42 @@
+# lakehouse-ann IVF searched on the GPU (lakehouse_ann.gpu_search.GpuIndex):
+# the tables of lakehouse_ivf_flat_cuvs, loaded into GPU memory once, each data
+# file's stored centroids and clusters as a cuVS IVF-Flat index. Probing
+# nprobe clusters per file returns the rows the CPU reader returns, so the
+# recall of a point equals lakehouse_ivf_flat_cuvs's at the same parameters.
+# The one-off load (read every file, build the cuVS indexes) is reported per
+# point as load_s / load_GB, not in the search time.
+#
+# Build parameters (the tables are built by lakehouse_ivf_flat_cuvs)
+# ----------------
+# n_clusters   IVF clusters per data file
+# layout       plain: PLAIN embeddings + IFVR byte runs, so the load reads
+#              the vectors as large ranges
+#
+# Search parameters
+# -----------------
+# nprobe       clusters probed per data file
+#
+# Constraints
+# -----------
+# search       lakehouse.lakehouse_ivf_search, as for the CPU reader, so both
+#              sweep the same points
+
+name: lakehouse_ivf_flat_cuvs_gpu_search
+gpu: true
+search: gpu
+table_from: lakehouse_ivf_flat_cuvs
+constraints:
+  search: lakehouse.lakehouse_ivf_search
+groups:
+  base:
+    build:
+      n_clusters: [128, 256, 512, 1024]
+      layout: [plain]
+    search:
+      nprobe: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+  test:
+    build:
+      n_clusters: [256]
+      layout: [plain]
+    search:
+      nprobe: [4, 16]
