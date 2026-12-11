@@ -9,7 +9,7 @@ registers a `lakehouse` backend with it, the way its OpenSearch and
 Elasticsearch backends plug in:
 
   build   write_indexed_table: an Iceberg table on object storage with a
-          Puffin IVF index per data file (and PQ codes with pq_subspaces).
+          Puffin IVF index per data file.
           Build time is the whole write: read, k-means, Parquet + Puffin, upload.
   search  vector_search, one query at a time (batch size 1). QPS is queries
           over the summed per-query wall time; latency is per query. Each
@@ -193,7 +193,6 @@ class LakehouseBackend(BenchmarkBackend):
         except NoSuchTableError:
             pass
         layout = params.get("layout", "zstd")
-        extra = {"pq_subspaces": params["pq_subspaces"]} if params.get("pq_subspaces") else {}
         t0 = time.perf_counter()
         tbl = write_indexed_table(cat, table, self.config["source"], self.column,
                                   n_clusters=params.get("n_clusters", 256),
@@ -201,7 +200,7 @@ class LakehouseBackend(BenchmarkBackend):
                                   compress_embedding=layout == "zstd",
                                   max_rows_per_file=self.config.get("max_rows_per_file", 200_000),
                                   gpu=self.config["gpu"], max_workers=self.config.get("build_workers", 4),
-                                  log=lambda msg: print(f"[lakehouse] {msg}", flush=True), **extra)
+                                  log=lambda msg: print(f"[lakehouse] {msg}", flush=True))
         seconds = time.perf_counter() - t0
         refs = list(index_refs(tbl, self.column).values())
         files = list(tbl.scan().plan_files())
@@ -209,9 +208,8 @@ class LakehouseBackend(BenchmarkBackend):
                 "rows": sum(f.file.record_count for f in files),
                 "data_bytes": sum(f.file.file_size_in_bytes for f in files),
                 "ivf_bytes": sum(r.length for r in refs),
-                "runs_bytes": sum(r.runs_length or 0 for r in refs),
-                "pq_bytes": sum(getattr(r, "pq_length", None) or 0 for r in refs)}
-        size = info["ivf_bytes"] + info["runs_bytes"] + info["pq_bytes"]
+                "runs_bytes": sum(r.runs_length or 0 for r in refs)}
+        size = info["ivf_bytes"] + info["runs_bytes"]
         os.makedirs(os.path.dirname(record), exist_ok=True)
         with open(record, "w") as f:
             json.dump({"build_time_seconds": seconds, "index_size_bytes": size, "metadata": info}, f, indent=1)
@@ -275,14 +273,12 @@ class LakehouseBackend(BenchmarkBackend):
             distances[i, :r.num_rows] = r["_distance"].to_numpy()
             for s in STATS:
                 tot.update(index_bytes=s.index_bytes, index_requests=s.index_requests,
-                           pq_bytes=getattr(s, "pq_bytes", 0), pq_requests=getattr(s, "pq_requests", 0),
                            vector_bytes=s.vector_bytes_read, vector_requests=s.vector_requests,
                            candidates=s.candidates)
         info = {name: round(tot[name] / len(Q)) for name in
-                ("index_bytes", "index_requests", "pq_bytes", "pq_requests", "vector_bytes",
-                 "vector_requests", "candidates")}
-        info["total_bytes"] = info["index_bytes"] + info["pq_bytes"] + info["vector_bytes"]
-        info["total_requests"] = info["index_requests"] + info["pq_requests"] + info["vector_requests"]
+                ("index_bytes", "index_requests", "vector_bytes", "vector_requests", "candidates")}
+        info["total_bytes"] = info["index_bytes"] + info["vector_bytes"]
+        info["total_requests"] = info["index_requests"] + info["vector_requests"]
         tmp = cache[:-4] + ".tmp.npz"
         np.savez(tmp, neighbors=neighbors, distances=distances, times=times, info=json.dumps(info))
         os.replace(tmp, cache)
@@ -365,12 +361,11 @@ def cmd_summary(a) -> None:
     builds = builds.sort_values(["algo_name", "n_clusters"])
     lines = [f"# {a.dataset}: lakehouse-ann on cuVS Bench", "",
              f"k={a.count}, batch size 1, {a.queries_note}", "", "## Builds", "",
-             "| index | build s | files | rows | index MB | PQ MB | data GB |", "|---|---:|---:|---:|---:|---:|---:|"]
+             "| index | build s | files | rows | index MB | data GB |", "|---|---:|---:|---:|---:|---:|"]
     for _, b in builds.iterrows():
         lines.append(f"| {b['index_name']} | {b['time']:.0f} | {b['files']} | {b['rows']:,} | "
-                     f"{(b['ivf_bytes'] + b['runs_bytes']) / 1e6:.0f} | {b['pq_bytes'] / 1e6:.0f} | "
-                     f"{b['data_bytes'] / 1e9:.1f} |")
-    params = ["n_clusters", *[c for c in ("nprobe", "pq_rerank") if c in raw]]
+                     f"{(b['ivf_bytes'] + b['runs_bytes']) / 1e6:.0f} | {b['data_bytes'] / 1e9:.1f} |")
+    params = ["n_clusters", "nprobe"]
     lines += ["", "## Search points", "", "| algorithm | " + " | ".join(params)
               + " | recall@10 | QPS | p50 ms | MB/query | requests/query |",
               "|---|" + "---:|" * (len(params) + 5)]

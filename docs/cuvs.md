@@ -163,7 +163,10 @@ implementation of the same per-file kernel.
 
 1. GPU index build (§1): done, measured on the 50M-row rebuild and a cuVS
    Bench sweep on 10M LAION embeddings.
-2. IVF-PQ codes in Puffin (§2), measuring bytes, latency and recall against the
-   current layout.
+2. IVF-PQ codes in Puffin (§2): prototyped and dropped for now
+   ([#2](https://github.com/lakevision-project/iceberg_filtered_ann/pull/2),
+   closed). In the same cuVS Bench sweep with 96-byte codes, the build was
+   3–4× slower than the flat GPU build and the search Pareto frontier did not
+   improve on local object storage.
 3. Batched filtered scoring (§3), if batch workloads matter.
 4. CAGRA (§4) only after the above, as a comparison point.
