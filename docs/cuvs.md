@@ -125,7 +125,7 @@ returns at the same `nprobe`, and queries read no object storage.
 
 * **Load**: with the PLAIN layout, the IFVR byte runs give each row's vector
   offset, so vectors are fetched as large parallel ranged reads instead of
-  through Parquet decoding. A 10M × 768 table (31 GB) loads in 24–27 s from the
+  through Parquet decoding. A 10M × 768 table (31 GB) loads in 23–27 s from the
   local MinIO, and takes about that much GPU memory.
 * **Filters**: pyiceberg plans `row_filter` as for `vector_search`, so pruned
   files are skipped. A file with a residual filter is searched exactly over

@@ -4,7 +4,8 @@
 # nprobe clusters per file returns the rows the CPU reader returns, so the
 # recall of a point equals lakehouse_ivf_flat_cuvs's at the same parameters.
 # The one-off load (read every file, build the cuVS indexes) is reported per
-# point as load_s / load_GB, not in the search time.
+# point as load_s / load_GB, not in the search time; the build time is the
+# table's build plus that load.
 #
 # Build parameters (the tables are built by lakehouse_ivf_flat_cuvs)
 # ----------------

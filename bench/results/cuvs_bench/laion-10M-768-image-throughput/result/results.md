@@ -2,6 +2,19 @@
 
 k=10, batch size 10, 50 published held-out LAION image queries (image-to-image), PLAIN + IFVR tables on MinIO at 127.0.0.1:9000, NVIDIA/cuvs cuvs_bench @ 8e47c3f
 
+## Builds
+
+| index | build s | files | rows | index MB | data GB |
+|---|---:|---:|---:|---:|---:|
+| lakehouse_ivf_flat_cuvs.n_clusters128.layoutplain | 204 | 50 | 10,000,000 | 60 | 30.8 |
+| lakehouse_ivf_flat_cuvs.n_clusters256.layoutplain | 205 | 50 | 10,000,000 | 80 | 30.8 |
+| lakehouse_ivf_flat_cuvs.n_clusters512.layoutplain | 136 | 50 | 10,000,000 | 120 | 30.8 |
+| lakehouse_ivf_flat_cuvs.n_clusters1024.layoutplain | 240 | 50 | 10,000,000 | 198 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters128.layoutplain | 229 | 50 | 10,000,000 | 60 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters256.layoutplain | 228 | 50 | 10,000,000 | 80 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters512.layoutplain | 159 | 50 | 10,000,000 | 120 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters1024.layoutplain | 265 | 50 | 10,000,000 | 198 | 30.8 |
+
 ## Search points
 
 | algorithm | n_clusters | nprobe | threads | recall@10 | QPS | latency ms | MB/query | requests/query | GPU load s |
@@ -156,6 +169,15 @@ k=10, batch size 10, 50 published held-out LAION image queries (image-to-image),
 | lakehouse_ivf_flat_cuvs_gpu_search | 1024 | 256 | 2 | 1.000 | 175.488 | 114.0 | - | - | 25 |
 | lakehouse_ivf_flat_cuvs_gpu_search | 1024 | 256 | 4 | 1.000 | 140.683 | 284.3 | - | - | 25 |
 | lakehouse_ivf_flat_cuvs_gpu_search | 1024 | 256 | 8 | 1.000 | 143.860 | 556.1 | - | - | 25 |
+
+## Average build time within recall range (s)
+
+| recall | lakehouse_ivf_flat_cuvs | lakehouse_ivf_flat_cuvs_gpu_search |
+|---|---:|---:|
+| 80–90% | 170 | - |
+| 90–95% | - | - |
+| 95–99% | 205 | 229 |
+| ≥ 99% | 198 | 236 |
 
 ## Average QPS within recall range (throughput plot)
 

@@ -372,16 +372,16 @@ The bars of the build plot; raw CSVs and the latency plot are in `bench/results/
 # after §8.1 (prep, and the lakehouse_ivf_flat_cuvs build); same environment
 export NUMPY_MADVISE_HUGEPAGE=0
 LAKE="numactl -N 0 --preferred=0 python bench/cuvs_bench/lakehouse.py"
-RUN="$LAKE run --backend-config bench/cuvs_bench/backend.example.yaml --dataset-path /data/cuvs_bench --groups base -k 10 --search"
+RUN="$LAKE run --backend-config bench/cuvs_bench/backend.example.yaml --dataset-path /data/cuvs_bench --groups base -k 10 --build --search"
 $RUN --dataset laion-10M-768-image --algorithms lakehouse_ivf_flat_cuvs_gpu_search -bs 1 -m latency
 $RUN --dataset laion-10M-768-image-throughput --algorithms lakehouse_ivf_flat_cuvs_gpu_search -bs 10 -m throughput -t 1:8
 $RUN --dataset laion-10M-768-image-throughput --algorithms lakehouse_ivf_flat_cuvs -bs 10 -m throughput -t 4
 $LAKE plot --dataset laion-10M-768-image --dataset-path /data/cuvs_bench --output-filepath plots/latency \
     --algorithms lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs_gpu_search --groups base \
-    -k 10 -bs 1 --mode latency --time-unit ms --y-scale log --x-start 0.5 --search
+    -k 10 -bs 1 --mode latency --time-unit ms --y-scale log --x-start 0.5 --build --search
 $LAKE plot --dataset laion-10M-768-image-throughput --dataset-path /data/cuvs_bench --output-filepath plots/throughput \
     --algorithms lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs_gpu_search --groups base \
-    -k 10 -bs 10 --mode throughput --y-scale log --x-start 0.5 --search
+    -k 10 -bs 10 --mode throughput --y-scale log --x-start 0.5 --build --search
 ```
 
 `lakehouse_ivf_flat_cuvs_gpu_search` searches §8.1's `lakehouse_ivf_flat_cuvs`
@@ -403,9 +403,11 @@ cuVS Bench's two search modes, with the loop of its C++ benchmark
   go to a second cuVS Bench dataset name because its result files aren't named
   by mode. As in cuVS Bench, a 1 s warm-up, then a run of at least 0.5 s; here
   every run also answers each query at least once, so recall covers all 50.
-  The GPU load is not in the search time: 24–27 s per table to read its 31 GB
-  from MinIO and build the cuVS indexes (`load_s` in the CSVs). One H100 NVL
-  with an RMM pool, NUMA-pinned.
+  One H100 NVL with an RMM pool, NUMA-pinned.
+* **Build**: both readers search the same tables, so both build plots start
+  from §8.1's build time. The GPU search adds the table's load into GPU
+  memory, which reads its 31 GB from MinIO and builds the cuVS indexes: 23–27 s
+  per table (`load_s` in the CSVs), not counted in its search time.
 
 ![latency mode: CPU reader vs GPU search](../bench/results/cuvs_bench/plots/gpu_search/latency/search-laion-10M-768-image-k10-batch_size1.png)
 
@@ -416,6 +418,8 @@ cuVS Bench's two search modes, with the loop of its C++ benchmark
 | 95–99% | 828 | 7.1 | 117× |
 | ≥ 99% | 4,580 | 7.2 | 638× |
 
+![latency mode: build time per recall band, CPU reader vs GPU search](../bench/results/cuvs_bench/plots/gpu_search/latency/build-laion-10M-768-image-k10-batch_size1.png)
+
 ![throughput mode: CPU reader vs GPU search](../bench/results/cuvs_bench/plots/gpu_search/throughput/search-laion-10M-768-image-throughput-k10-batch_size10.png)
 
 | recall band | CPU reader (QPS) | GPU (QPS) | speed-up |
@@ -425,8 +429,11 @@ cuVS Bench's two search modes, with the loop of its C++ benchmark
 | 95–99% | 1.36 | 1,192 | 878× |
 | ≥ 99% | 0.31 | 825 | 2,696× |
 
-Averages of each plot's Pareto-frontier points in each recall band. On the
-GPU, QPS falls with every thread added (cuvs.md §3), so its whole throughput
+![throughput mode: build time per recall band, CPU reader vs GPU search](../bench/results/cuvs_bench/plots/gpu_search/throughput/build-laion-10M-768-image-throughput-k10-batch_size10.png)
+
+The tables and the build plots' bars average each mode's Pareto-frontier
+points in each recall band; a dash or a missing bar is a band with no frontier
+point. On the GPU, QPS falls with every thread added (cuvs.md §3), so its whole throughput
 frontier is one thread. Raw CSVs and `results.md` are in `bench/results/cuvs_bench/`.
 
 ---

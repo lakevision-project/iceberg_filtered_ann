@@ -11,6 +11,8 @@ Elasticsearch backends plug in:
   build   write_indexed_table: an Iceberg table on object storage with a
           Puffin IVF index per data file.
           Build time is the whole write: read, k-means, Parquet + Puffin, upload.
+          With `search: gpu`, plus the table's load into GPU memory, which
+          builds the cuVS indexes the search runs on.
   search  `search: cpu` (default): vector_search, reading object storage for
           every query (a batch is its queries one after another); each point
           also records the bytes and requests a query makes.
@@ -156,12 +158,17 @@ class LakehouseConfigLoader(ConfigLoader):
                 index_dir = os.path.join(dataset_path, dataset, "index")
                 built = name if not meta["table_from"] else ".".join(
                     [meta["table_from"]] + [f"{k}{v}" for k, v in build.items()])
+                # Tables are named without the dataset, so datasets with the same
+                # rows (e.g. one per search mode) share them and their build record.
+                record = os.path.join(index_dir, built + ".json")
+                if not os.path.exists(record):
+                    record = next(iter(sorted(glob.glob(os.path.join(dataset_path, "*", "index", built + ".json")))),
+                                  record)
                 index = IndexConfig(name=name, algo=algo, build_param=build, search_params=points,
                                     file=os.path.join(index_dir, name))
                 configs.append(BenchmarkConfig(indexes=[index], backend_config={
                     "name": name, "algo": algo, "group": group, "gpu": meta["gpu"],
-                    "search": meta["search"], "table_from": meta["table_from"],
-                    "record": os.path.join(index_dir, built + ".json"),
+                    "search": meta["search"], "table_from": meta["table_from"], "record": record,
                     "table": f"{namespace}.{built.replace('.', '_')}", **settings}))
         return configs
 
@@ -205,9 +212,14 @@ class LakehouseBackend(BenchmarkBackend):
                 done = json.load(f)
             print(f"[lakehouse] {index.name}: built before in {done['build_time_seconds']:.0f}s, "
                   f"reusing {table}", flush=True)
-            return BuildResult(index_path=index.name, build_time_seconds=done["build_time_seconds"],
+            seconds, info = done["build_time_seconds"], {**meta, **done["metadata"]}
+            if self.config.get("search") == "gpu":
+                load = self._gpu_load(index, cat.load_table(table), force)
+                info.update(table_build_s=round(seconds, 1), **load)
+                seconds += load["load_s"]
+            return BuildResult(index_path=index.name, build_time_seconds=seconds,
                                index_size_bytes=done["index_size_bytes"], algorithm=self.algo,
-                               build_params=params, metadata={**meta, **done["metadata"]})
+                               build_params=params, metadata=info)
         from pyiceberg.exceptions import NoSuchTableError
 
         from lakehouse_ann.puffin import index_refs
@@ -240,6 +252,23 @@ class LakehouseBackend(BenchmarkBackend):
         print(f"[lakehouse] {index.name}: built in {seconds:.1f}s, {info}", flush=True)
         return BuildResult(index_path=index.name, build_time_seconds=seconds, index_size_bytes=size,
                            algorithm=self.algo, build_params=params, metadata={**meta, **info})
+
+    def _gpu_load(self, index, tbl, force) -> dict:
+        """The table's load into GPU memory, timed as the search does it: the
+        build of the GPU index (recorded next to it; -f measures it again)."""
+        path = index.file + ".load.json"
+        if not force and os.path.exists(path):
+            with open(path) as f:
+                return json.load(f)
+        searcher = _GpuSearcher(tbl, self.column)
+        try:
+            load = searcher.stats(0)
+        finally:
+            searcher.close()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(load, f)
+        return load
 
     def search(self, dataset, indexes, k, batch_size=1, mode="latency", force=False,
                search_threads=None, dry_run=False) -> list[SearchResult]:

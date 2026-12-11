@@ -10,6 +10,10 @@ k=10, batch size 1, 50 published held-out LAION image queries (image-to-image), 
 | lakehouse_ivf_flat_cuvs.n_clusters256.layoutplain | 205 | 50 | 10,000,000 | 80 | 30.8 |
 | lakehouse_ivf_flat_cuvs.n_clusters512.layoutplain | 136 | 50 | 10,000,000 | 120 | 30.8 |
 | lakehouse_ivf_flat_cuvs.n_clusters1024.layoutplain | 240 | 50 | 10,000,000 | 198 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters128.layoutplain | 229 | 50 | 10,000,000 | 60 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters256.layoutplain | 228 | 50 | 10,000,000 | 80 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters512.layoutplain | 159 | 50 | 10,000,000 | 120 | 30.8 |
+| lakehouse_ivf_flat_cuvs_gpu_search.n_clusters1024.layoutplain | 265 | 50 | 10,000,000 | 198 | 30.8 |
 | lakehouse_ivf_flat_numpy.n_clusters128.layoutplain | 481 | 50 | 10,000,000 | 60 | 30.8 |
 | lakehouse_ivf_flat_numpy.n_clusters256.layoutplain | 718 | 50 | 10,000,000 | 80 | 30.8 |
 | lakehouse_ivf_flat_numpy.n_clusters512.layoutplain | 1191 | 50 | 10,000,000 | 120 | 30.8 |
@@ -112,12 +116,12 @@ k=10, batch size 1, 50 published held-out LAION image queries (image-to-image), 
 
 ## Average build time within recall range (s)
 
-| recall | lakehouse_ivf_flat_cuvs | lakehouse_ivf_flat_numpy |
-|---|---:|---:|
-| 80–90% | 170 | 955 |
-| 90–95% | 136 | 955 |
-| 95–99% | 205 | 1033 |
-| ≥ 99% | 198 | 1096 |
+| recall | lakehouse_ivf_flat_cuvs | lakehouse_ivf_flat_cuvs_gpu_search | lakehouse_ivf_flat_numpy |
+|---|---:|---:|---:|
+| 80–90% | 170 | 228 | 955 |
+| 90–95% | 136 | 159 | 955 |
+| 95–99% | 205 | 228 | 1033 |
+| ≥ 99% | 198 | 211 | 1096 |
 
 ## Average QPS within recall range (throughput plot)
 
