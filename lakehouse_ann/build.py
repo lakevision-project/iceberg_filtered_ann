@@ -72,9 +72,16 @@ def kmeans(x: np.ndarray, k: int, *, iters: int = 20, sample: int = 65536, seed:
     return cent
 
 
-def build_blob(vectors: np.ndarray, n_clusters: int, *, seed: int = 42) -> IndexBlob:
-    cent = kmeans(vectors, n_clusters, seed=seed)
-    a = assign(vectors, cent)
+def build_blob(vectors: np.ndarray, n_clusters: int, *, seed: int = 42, gpu: bool = False) -> IndexBlob:
+    """`gpu` runs k-means and the assignment with cuVS (see gpu.py); the blob
+    layout is the same either way."""
+    if gpu:
+        from . import gpu as _gpu
+        cent = _gpu.kmeans(vectors, n_clusters, seed=seed)
+        a = _gpu.assign(vectors, cent)
+    else:
+        cent = kmeans(vectors, n_clusters, seed=seed)
+        a = assign(vectors, cent)
     order = np.argsort(a, kind="stable")          # ascending row ids within each cluster
     counts = np.bincount(a, minlength=len(cent))
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.uint64)
@@ -87,7 +94,7 @@ def build_blob(vectors: np.ndarray, n_clusters: int, *, seed: int = 42) -> Index
 
 def index_table(table: pa.Table, out_path: str, column: str, n_clusters: int,
                 *, row_group_size: int = 8192, seed: int = 42, cluster_rows: bool = True,
-                compress_embedding: bool = False) -> int:
+                compress_embedding: bool = False, gpu: bool = False) -> int:
     """Index `table` and write it to `out_path`.
 
     `cluster_rows` (default) also SORTS the rows by cluster before writing, so
@@ -101,9 +108,11 @@ def index_table(table: pa.Table, out_path: str, column: str, n_clusters: int,
     uncompressed PLAIN. Byte offsets can then not be verified, so the file
     carries no IFVR runs and readers fetch vectors by row group — keep the
     row group size small enough that `nprobe` clusters span only a few.
+
+    `gpu` builds the index with cuVS (gpu.py).
     """
     vecs = embedding_matrix(table.column(column))
-    blob = build_blob(vecs, n_clusters, seed=seed)
+    blob = build_blob(vecs, n_clusters, seed=seed, gpu=gpu)
     if cluster_rows:
         table, vecs = _sorted_by_cluster(table, vecs, blob)
     return write_indexed_parquet(table, out_path, column, blob, vecs,
@@ -119,14 +128,15 @@ def _sorted_by_cluster(table: pa.Table, vecs: np.ndarray, blob: IndexBlob):
 
 def index_table_external(table: pa.Table, out_path: str, column: str, n_clusters: int,
                          *, row_group_size: int = 8192, seed: int = 42, cluster_rows: bool = True,
-                         compress_embedding: bool = False) -> tuple[int, bytes, bytes | None]:
+                         compress_embedding: bool = False,
+                         gpu: bool = False) -> tuple[int, bytes, bytes | None]:
     """Like index_table, but the index is NOT spliced into the file: write the
     data file as plain Parquet and return (bytes written, IFVI bytes, IFVR bytes
     or None) for storing elsewhere, e.g. in a Puffin file (see puffin.py)."""
     from .footer import _write, locate_value_runs, resolve, writer_options
     from .format import serialize, serialize_runs
     vecs = embedding_matrix(table.column(column))
-    blob = build_blob(vecs, n_clusters, seed=seed)
+    blob = build_blob(vecs, n_clusters, seed=seed, gpu=gpu)
     if cluster_rows:
         table, vecs = _sorted_by_cluster(table, vecs, blob)
     raw = _write(table, writer_options(table, column, row_group_size,
@@ -139,7 +149,8 @@ def index_table_external(table: pa.Table, out_path: str, column: str, n_clusters
 
 
 def index_existing_file(io, path: str, column: str, n_clusters: int, *, seed: int = 42,
-                        ranged_runs: bool = True) -> tuple[bytes, bytes | None, int]:
+                        ranged_runs: bool = True,
+                        gpu: bool = False) -> tuple[bytes, bytes | None, int]:
     """Build an index for a data file that is NOT rewritten (rows stay in their
     order). Reads only the embedding column, plus, when that column is
     PLAIN + uncompressed and `ranged_runs`, the whole file once, to record IFVR
@@ -160,7 +171,7 @@ def index_existing_file(io, path: str, column: str, n_clusters: int, *, seed: in
         if ranged_runs and plain and md.num_row_groups:
             f.seek(0)
             runs = locate_value_runs(f.read(), vecs, column)
-    blob = build_blob(vecs, n_clusters, seed=seed)    # postings in the file's row order
+    blob = build_blob(vecs, n_clusters, seed=seed, gpu=gpu)    # postings in the file's row order
     return serialize(blob), (serialize_runs(runs) if runs is not None else None), len(vecs)
 
 
@@ -177,6 +188,7 @@ def main(argv=None):
     ap.add_argument("--compress-embedding", action="store_true",
                     help="zstd the embedding column (no IFVR runs; readers "
                          "fetch vectors by row group)")
+    ap.add_argument("--gpu", action="store_true", help="build the index on the GPU with cuVS")
     args = ap.parse_args(argv)
     os.makedirs(args.out_dir, exist_ok=True)
     for path in args.inputs:
@@ -186,7 +198,7 @@ def main(argv=None):
         out = os.path.join(args.out_dir, os.path.basename(path))
         n = index_table(table, out, args.column, k, row_group_size=args.row_group_size,
                         cluster_rows=not args.keep_row_order,
-                        compress_embedding=args.compress_embedding)
+                        compress_embedding=args.compress_embedding, gpu=args.gpu)
         print(f"{out}: {table.num_rows} rows, {k} clusters, {n / 1e6:.1f} MB, "
               f"{time.perf_counter() - t0:.1f}s")
 

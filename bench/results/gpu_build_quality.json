@@ -1,0 +1,27 @@
+{
+ "file": "/raid/lakehouse_ann_bench/staging/part-0003.parquet",
+ "rows": 200000,
+ "n_clusters": 256,
+ "queries": 200,
+ "cpu, 65,536-row sample (default)": {
+  "build_s": 20.04,
+  "recall_nprobe_4": 0.6635,
+  "recall_nprobe_8": 0.7565,
+  "recall_nprobe_16": 0.8345,
+  "recall_nprobe_32": 0.8985
+ },
+ "gpu, 65,536-row sample": {
+  "build_s": 0.2,
+  "recall_nprobe_4": 0.6685,
+  "recall_nprobe_8": 0.7585,
+  "recall_nprobe_16": 0.8375,
+  "recall_nprobe_32": 0.906
+ },
+ "gpu, all rows (default)": {
+  "build_s": 0.21,
+  "recall_nprobe_4": 0.759,
+  "recall_nprobe_8": 0.817,
+  "recall_nprobe_16": 0.8845,
+  "recall_nprobe_32": 0.9195
+ }
+}
