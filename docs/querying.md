@@ -114,6 +114,9 @@ the scheduling overhead outweighs the gain.
 | `nprobe` | 8 | clusters probed per file (filtered: clusters *with matches*) |
 | `filtered_overfetch` | 16 | filtered IVF keeps probing until `overfetch·k` matching candidates |
 | `exact_bias` | 1.5 | prefer the exact plan unless IVF reads are this many times cheaper |
+| `use_pq` | True | rank probed rows on their PQ codes first, where a file has them ([cuVS §2](cuvs.md#2-pq-codes-as-a-puffin-blob)) |
+| `pq_rerank` | 100 | rows re-scored with exact vectors after PQ ranking |
+| `pq_rerank_scope` | `"file"` | `"file"`: `pq_rerank` rows per file; `"query"`: the best `pq_rerank` rows over all files, in a second pass (`vector_search` only) |
 | `coalesce_gap` | auto | merge ranged reads closer than this (128 KiB local, 1 MiB object storage) |
 | `io_threads` | 16 | ranged-read pool for vectors |
 | `filter_read` | `"batched"` | filter-column reads: batched ranged prefetch or `"per_rg"` |

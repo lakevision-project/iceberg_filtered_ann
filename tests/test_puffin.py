@@ -144,7 +144,7 @@ def test_mismatched_ref_is_ignored(cat, plain_table, tmp_path):
     from lakehouse_ann.puffin import write_puffin
     from lakehouse_ann.build import index_existing_file
     tbl, src, paths = plain_table
-    ivf, _, rows = index_existing_file(tbl.io, paths[0], "embedding", 8)
+    ivf, _, rows, _ = index_existing_file(tbl.io, paths[0], "embedding", 8)
     bad = str(tmp_path / "bad.puffin")
     write_puffin(tbl.io, bad, [{"data_file": paths[0], "size": 1, "rows": rows, "ivf": ivf}],
                  field_id=3, snapshot_id=1, sequence_number=1)

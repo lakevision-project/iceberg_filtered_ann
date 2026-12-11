@@ -1,8 +1,8 @@
 # Benchmarks
 
-Eight experiments, from a laptop to a 50M-row table on a Ray cluster, and GPU
-index builds on one machine (a 50M-row rebuild, and a cuVS Bench sweep on 10M
-public LAION embeddings). Unless noted:
+Nine experiments, from a laptop to a 50M-row table on a Ray cluster, GPU index
+builds on one machine (a 50M-row rebuild, and a cuVS Bench sweep on 10M public
+LAION embeddings), and PQ codes in Puffin on the same LAION set. Unless noted:
 k = 10, L2 distance, and recall@10 against **exact** search over the same rows and
 the same filter. Raw results are in `bench/results/`.
 
@@ -365,6 +365,40 @@ NumPy build, unchanged, and `--gpu`.
 | ≥ 99% | 1,096 | 198 | 5.5× |
 
 The bars of the build plot; raw CSVs and the latency plot are in `bench/results/cuvs_bench/`.
+
+## 9. PQ codes in Puffin, LAION CLIP embeddings on MinIO
+
+```bash
+NUMPY_MADVISE_HUGEPAGE=0 numactl -N 0 --preferred=0 \
+python bench/cuvs_bench/lakehouse.py run --backend-config bench/cuvs_bench/backend.example.yaml \
+    --dataset laion-10M-768-image --dataset-path /data/cuvs_bench \
+    --algorithms lakehouse_ivf_pq_cuvs --groups base -k 10 -bs 1 -m latency
+python bench/cuvs_bench/lakehouse.py plot --dataset laion-10M-768-image --dataset-path /data/cuvs_bench \
+    --output-filepath plots --algorithms lakehouse_ivf_flat_numpy,lakehouse_ivf_flat_cuvs,lakehouse_ivf_pq_cuvs \
+    -k 10 -bs 1 --mode throughput --y-scale log --x-start 0.5 --build --search
+```
+
+The [§8.1](#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings)
+sweep (same data, queries, tables, timing and `PYTHONPATH`) with a third
+algorithm, `lakehouse_ivf_pq_cuvs`: the GPU build plus 96-byte PQ codes per row
+(`--pq-subspaces 96`, 1/32 of the vectors; [cuVS §2](cuvs.md#2-pq-codes-as-a-puffin-blob)).
+Queries rank the probed rows on the codes and re-score the best `pq_rerank`
+rows of the query (10, 50 or 200) with exact vectors.
+
+![search Pareto, flat vs PQ](../bench/results/cuvs_bench/plots/all/throughput/search-laion-10M-768-image-k10-batch_size1.png)
+
+![build time per recall band, flat vs PQ](../bench/results/cuvs_bench/plots/all/throughput/build-laion-10M-768-image-k10-batch_size1.png)
+
+| recall band | flat, NumPy (s) | flat, cuVS (s) | PQ, cuVS (s) |
+|---|---:|---:|---:|
+| 80–90% | 955 | 170 | 565 |
+| 90–95% | 955 | 136 | 585 |
+| 95–99% | 1,033 | 205 | 570 |
+| ≥ 99% | 1,096 | 198 | 570 |
+
+PQ reads 1.1–11× fewer bytes than flat at the same clusters and nprobe, but the
+re-rank depth caps its recall (about 0.69 at 10 rows, 0.98 at 50, 1.0 at 200), so
+its frontier is above flat only at recall ≥ 0.99.
 
 ---
 

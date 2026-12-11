@@ -36,7 +36,7 @@ from pyiceberg.io.pyarrow import _read_deletes, expression_to_pyarrow
 from pyiceberg.manifest import DataFileContent
 from pyiceberg.table import Table
 
-from .search import DISTANCE_COL, STATS, SearchConfig, search_file
+from .search import DISTANCE_COL, STATS, SearchConfig, Shortlist, search_file
 
 __all__ = ["vector_search", "create_table_from_files", "STATS"]
 
@@ -79,8 +79,8 @@ def vector_search(tbl: Table, column: str, query, k: int = 10, *,
         row_filter = parse(row_filter)
     query = np.asarray(query, dtype=np.float32).reshape(-1)
     is_remote = "://" in tbl.metadata.location and not tbl.metadata.location.startswith("file:")
-    cfg = SearchConfig(k=k, nprobe=nprobe, coalesce_gap=(1024 if is_remote else 128) * 1024,
-                       **cfg_overrides)
+    cfg_overrides.setdefault("coalesce_gap", (1024 if is_remote else 128) * 1024)
+    cfg = SearchConfig(k=k, nprobe=nprobe, **cfg_overrides)
 
     scan = tbl.scan(row_filter=row_filter, snapshot_id=snapshot_id)
     tasks = list(scan.plan_files())
@@ -90,20 +90,37 @@ def vector_search(tbl: Table, column: str, query, k: int = 10, *,
     from .puffin import index_refs, ref_for
     refs = {} if cfg.index_location == "footer" else index_refs(tbl, column)  # Puffin, if any
 
-    def one(task):
+    two_phase = cfg.use_pq and cfg.pq_rerank_scope == "query"
+
+    def one(task, rerank=None):            # rerank: phase 2, rows already filtered
         path = task.file.file_path
-        expr, cols = _arrow_filter(tbl, task.residual)
-        deleted = _deleted_positions(tbl, task)
+        expr, cols = _arrow_filter(tbl, task.residual) if rerank is None else (None, ())
+        deleted = _deleted_positions(tbl, task) if rerank is None else None
         with tbl.io.new_input(path).open() as src:
             file_schema = pq.read_schema(src).remove_metadata()
             names = selected_fields or tuple(n for n in file_schema.names)
             keep = [file_schema.field(n) for n in file_schema.names if n in names]
             out_schema = pa.schema(keep + [pa.field(DISTANCE_COL, pa.float32())])
             return search_file(src, path, column, query, cfg, out_schema, expr, cols, deleted,
-                               index_ref=ref_for(refs, task.file), index_io=tbl.io)
+                               index_ref=ref_for(refs, task.file), index_io=tbl.io,
+                               defer_rerank=two_phase, rerank=rerank)
 
     with ThreadPoolExecutor(max_workers) as ex:
-        parts = [t for t in ex.map(one, tasks) if t.num_rows]
+        results = list(ex.map(one, tasks))
+        lists = [(t, r) for t, r in zip(tasks, results) if isinstance(r, Shortlist)]
+        if lists:
+            # One rerank for the whole query: PQ distances of every file are
+            # estimates of the same L2 distance, so they rank together.
+            approx = np.concatenate([r.approx for _, r in lists])
+            owner = np.repeat(np.arange(len(lists)), [len(r.rows) for _, r in lists])
+            start = np.cumsum([0] + [len(r.rows) for _, r in lists])
+            n = max(k, cfg.pq_rerank)
+            best = np.argpartition(approx, n - 1)[:n] if len(approx) > n else np.arange(len(approx))
+            jobs = [(t, r.take(best[owner[best] == j] - start[j]))
+                    for j, (t, r) in enumerate(lists) if np.any(owner[best] == j)]
+            results = [r for r in results if not isinstance(r, Shortlist)]
+            results += ex.map(lambda a: one(*a), jobs)
+        parts = [t for t in results if t.num_rows]
     if not parts:
         return pa.table({})
     merged = pa.concat_tables(parts, promote_options="permissive")

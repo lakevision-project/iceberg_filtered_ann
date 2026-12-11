@@ -1,0 +1,50 @@
+# lakehouse-ann IVF with PQ codes in Puffin (IFPQ), built on the GPU with cuVS:
+# probed candidates are ranked on pq_subspaces-byte codes, and only the best
+# pq_rerank of the query (pq_rerank_scope query) or of each file (file) are
+# re-ranked on their full vectors.
+#
+# Build parameters
+# ----------------
+# n_clusters      IVF clusters per data file (files of max_rows_per_file rows)
+# layout          zstd or plain (PLAIN embeddings + IFVR byte runs)
+# pq_subspaces    PQ code bytes per row (8-bit codes); must divide the dim
+#
+# Search parameters
+# -----------------
+# nprobe            clusters probed per data file
+# use_pq            rank candidates on the PQ codes
+# pq_rerank         candidates re-ranked on full vectors
+# pq_rerank_scope   query (pq_rerank in all) or file (pq_rerank per file)
+#
+# Constraints
+# -----------
+# search       lakehouse.lakehouse_ivf_search: nprobe <= n_clusters / 4, the
+#              way cuvs_ivf_pq requires nprobe <= nlist. A point never probes
+#              more than a quarter of each file's clusters (nprobe 64 at 256),
+#              so its cost stays about the same across cluster counts.
+
+name: lakehouse_ivf_pq_cuvs
+gpu: true
+constraints:
+  search: lakehouse.lakehouse_ivf_search
+groups:
+  base:
+    build:
+      n_clusters: [128, 256, 512, 1024]
+      layout: [plain]
+      pq_subspaces: [96]
+    search:
+      nprobe: [2, 4, 8, 16, 32, 64, 128, 256]
+      use_pq: [true]
+      pq_rerank: [10, 50, 200]
+      pq_rerank_scope: [query]
+  test:
+    build:
+      n_clusters: [256]
+      layout: [plain]
+      pq_subspaces: [96]
+    search:
+      nprobe: [4]
+      use_pq: [true]
+      pq_rerank: [10, 50]
+      pq_rerank_scope: [query]

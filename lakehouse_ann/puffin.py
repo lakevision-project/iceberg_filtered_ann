@@ -18,6 +18,9 @@ Blobs written here (one pair per indexed data file):
     lakehouse-ann-ivf-v1       the IFVI v1 index (format.py)
     lakehouse-ann-ivf-runs-v1  optional IFVR byte runs into the data file, so
                                single vectors can be fetched with ranged reads
+    lakehouse-ann-ivf-pq-v1    optional IFPQ product-quantized codes of every
+                               row (pq.py), bound to the IVF blob, with an
+                               extra `pq-subspaces` property
 
 each with properties `referenced-data-file`, `data-file-size-in-bytes`,
 `record-count`, `metric`. Because the index stores row positions within one
@@ -42,6 +45,7 @@ import threading
 MAGIC = b"PFA1"
 IVF_BLOB = "lakehouse-ann-ivf-v1"
 RUNS_BLOB = "lakehouse-ann-ivf-runs-v1"
+PQ_BLOB = "lakehouse-ann-ivf-pq-v1"
 PROPERTY_PREFIX = "lakehouse_ann.index."
 CREATED_BY = "lakehouse-ann"
 
@@ -57,6 +61,9 @@ class IndexRef:
     data_file: str
     data_file_size: int
     record_count: int
+    pq_offset: int | None = None
+    pq_length: int | None = None
+    pq_subspaces: int | None = None
 
     def matches(self, data_file) -> bool:
         """True if this ref was built for exactly this pyiceberg DataFile."""
@@ -69,21 +76,21 @@ class IndexRef:
 
 def build_puffin(entries, *, field_id: int, snapshot_id: int, sequence_number: int,
                  metric: str = "l2") -> bytes:
-    """Puffin bytes holding one IVF blob (+ optional runs blob) per entry.
+    """Puffin bytes holding one IVF blob (+ optional runs and PQ blobs) per entry.
 
     entries: iterable of dicts with keys data_file, size, rows, ivf (bytes),
-    runs (bytes or None).
+    runs (bytes or None), pq (bytes, optional).
     """
     buf = bytearray(MAGIC)
     blobs = []
 
-    def add(kind, payload, e):
+    def add(kind, payload, e, **extra):
         blobs.append({
             "type": kind, "fields": [field_id], "snapshot-id": snapshot_id,
             "sequence-number": sequence_number, "offset": len(buf), "length": len(payload),
             "properties": {"referenced-data-file": e["data_file"],
                            "data-file-size-in-bytes": str(e["size"]),
-                           "record-count": str(e["rows"]), "metric": metric},
+                           "record-count": str(e["rows"]), "metric": metric, **extra},
         })
         buf.extend(payload)
 
@@ -91,6 +98,9 @@ def build_puffin(entries, *, field_id: int, snapshot_id: int, sequence_number: i
         add(IVF_BLOB, e["ivf"], e)
         if e.get("runs"):
             add(RUNS_BLOB, e["runs"], e)
+        if e.get("pq"):
+            from .pq import n_subspaces_of
+            add(PQ_BLOB, e["pq"], e, **{"pq-subspaces": str(n_subspaces_of(e["pq"]))})
     payload = json.dumps({"blobs": blobs, "properties": {"created-by": CREATED_BY}},
                          separators=(",", ":")).encode()
     buf.extend(MAGIC + payload + struct.pack("<i", len(payload)) + b"\0\0\0\0" + MAGIC)
@@ -157,18 +167,21 @@ def index_refs(tbl, column: str) -> dict[str, IndexRef]:
         for b in read_footer(tbl.io, path):
             props = b.get("properties", {})
             df = props.get("referenced-data-file")
-            if df and b["type"] in (IVF_BLOB, RUNS_BLOB):
+            if df and b["type"] in (IVF_BLOB, RUNS_BLOB, PQ_BLOB):
                 found.setdefault(df, {"props": props})[b["type"]] = b
         for df, d in found.items():
             if IVF_BLOB not in d:
                 continue
-            ivf, runs = d[IVF_BLOB], d.get(RUNS_BLOB)
+            ivf, runs, pq = d[IVF_BLOB], d.get(RUNS_BLOB), d.get(PQ_BLOB)
             refs[df] = IndexRef(
                 puffin=path, offset=ivf["offset"], length=ivf["length"],
                 runs_offset=runs["offset"] if runs else None,
                 runs_length=runs["length"] if runs else None,
                 data_file=df, data_file_size=int(d["props"]["data-file-size-in-bytes"]),
-                record_count=int(d["props"]["record-count"]))
+                record_count=int(d["props"]["record-count"]),
+                pq_offset=pq["offset"] if pq else None,
+                pq_length=pq["length"] if pq else None,
+                pq_subspaces=int(pq["properties"]["pq-subspaces"]) if pq else None)
     return refs
 
 

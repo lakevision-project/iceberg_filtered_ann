@@ -116,7 +116,9 @@ python -m lakehouse_ann.write attach --catalog prod --table vec.docs --column em
 Both commands take `--gpu` to build the indexes with NVIDIA cuVS (`pip install -e '.[gpu]'`;
 2.7× faster on a 50M-row rebuild and 5.1–7.0× per recall band in a
 [cuVS Bench](docs/benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings)
-sweep on 10M LAION embeddings, same format). See [docs/cuvs.md](docs/cuvs.md).
+sweep on 10M LAION embeddings, same format) and `--pq-subspaces M` to also store
+M-byte PQ codes per row in Puffin, which queries rank on before reading exact vectors.
+See [docs/cuvs.md](docs/cuvs.md).
 
 The same API
 is available from Python (`lakehouse_ann.write.write_indexed_table`,
@@ -159,7 +161,7 @@ its own is in [docs/why-daft.md](docs/why-daft.md).
 The index itself is engine-neutral: every file stays plain Parquet. For what
 Spark, Trino, DuckDB or any other engine would add to search it fast, see
 [docs/other-engines.md](docs/other-engines.md). For GPU acceleration with NVIDIA
-cuVS (index builds, implemented; compressed codes and batched filtered search, proposed), see
+cuVS (index builds and PQ codes, implemented; batched filtered search, proposed), see
 [docs/cuvs.md](docs/cuvs.md).
 
 ## Quick start
@@ -169,7 +171,7 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e ".[test]"          # core; add ,ray and/or ,embed and/or ,gpu for those modes
 python bench/make_data.py --out data          # synthetic 1M x 128, ~1 min
 python bench/iceberg_demo.py                  # local SQLite catalog + the pyiceberg demo
-pytest -q                                     # 54 tests, no network (data-dependent ones skip without the two steps above, GPU ones without cuVS)
+pytest -q                                     # 66 tests, no network (data-dependent ones skip without the two steps above, GPU ones without cuVS)
 python examples/01_pyiceberg.py               # ... 02_daft, 03_sql, 04_ray
 examples/write_local.sh                       # embed -> index -> register -> query
 ```
@@ -182,6 +184,7 @@ Kubernetes, see [deploy/kubernetes](deploy/kubernetes/README.md).
 
 ```
 lakehouse_ann/   format.py              IFVI/IFVR index blobs
+                 pq.py                  IFPQ PQ codes, a companion Puffin blob
                  puffin.py  footer.py   where they live: Puffin files (default) or the Parquet footer
                  build.py   gpu.py      k-means (NumPy or cuVS), cluster-sort, write one indexed file
                  search.py              per-file kernel: filter → plan → fetch → score → project
@@ -190,7 +193,7 @@ lakehouse_ann/   format.py              IFVI/IFVR index blobs
                  iceberg_sql.py         (ii)/(iii)/(iv)  Daft DataSource planned by pyiceberg, ann_sql
                  embed.py  write.py     write path: embed, index, register, attach (local or Ray)
 examples/        one script per query mode, write-path scripts, remote catalog
-bench/           synthetic data, local benchmarks, SQL demo, Ray benchmark, GPU build benchmark, results/*.json
+bench/           synthetic data, local benchmarks, SQL demo, Ray benchmark, GPU build and PQ (LAION) benchmarks, results/*.json
                  cuvs_bench/            lakehouse-ann as a cuVS Bench backend (build/search Pareto sweeps)
 deploy/          Ray on Kubernetes: manifest, deploy script, Dockerfile
 docs/            design, querying, writing, benchmarks, why Daft, other engines, cuVS
@@ -200,8 +203,8 @@ tests/           format, footer, kernel, writer, all front ends, write path
 ## Status and limits
 
 This is research code that accompanies the paper. It supports **L2 distance** only;
-for cosine, normalize the vectors, which `embed` does by default. It has no PQ compression
-(see [docs/cuvs.md](docs/cuvs.md) for a GPU path to it), and doesn't prune across files by vector distance: the per-file centroid and radius
+for cosine, normalize the vectors, which `embed` does by default. PQ codes are optional
+and 8-bit only ([docs/cuvs.md](docs/cuvs.md)). It doesn't prune across files by vector distance: the per-file centroid and radius
 are written but not yet used. Equality deletes are not supported (positional
 deletes and deletion vectors are). See the limits sections of the docs.
 

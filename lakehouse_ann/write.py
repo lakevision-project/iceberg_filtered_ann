@@ -90,6 +90,7 @@ class IndexOptions:
     min_rows_per_cluster: int = 64     # small files/partitions get fewer clusters
     max_rows_per_file: int = 500_000   # larger inputs are split into several indexed files
     gpu: bool = False                  # k-means + assignment with cuVS (gpu.py)
+    pq_subspaces: int = 0              # > 0: also store that many bytes of PQ codes per row (pq.py)
 
 
 def _split_by_partition(table: pa.Table, fields: list[PartitionField]):
@@ -130,7 +131,7 @@ def index_one(src_path: str, src_io, dest_io, dest_prefix: str, fields: list[Par
     """Steps 1-5 for one input file. Returns one record per output file.
 
     With opts.index_location == "puffin", records carry the index bytes
-    (`ivf`, `runs`) for the driver to collect into a Puffin file; with
+    (`ivf`, `runs`, `pq`) for the driver to collect into a Puffin file; with
     "footer", the index is spliced into the data file itself. `indexed` holds
     destination paths that already have a valid Puffin index (resume)."""
     from .build import index_existing_file, index_table, index_table_external
@@ -171,8 +172,10 @@ def index_one(src_path: str, src_io, dest_io, dest_prefix: str, fields: list[Par
                     out.append({**rec, "skipped": True})
                     continue
                 if puffin:                           # uploaded, index lost: rebuild it in place
-                    ivf, runs, _ = index_existing_file(dest_io, dest, opts.column, k, gpu=opts.gpu)
-                    out.append({**rec, "skipped": True, "ivf": ivf, "runs": runs, "size": size})
+                    ivf, runs, _, pqb = index_existing_file(dest_io, dest, opts.column, k, gpu=opts.gpu,
+                                                            pq_subspaces=opts.pq_subspaces)
+                    out.append({**rec, "skipped": True, "ivf": ivf, "runs": runs, "pq": pqb,
+                                "size": size})
                     continue
         except (OSError, FileNotFoundError):
             pass
@@ -180,15 +183,15 @@ def index_one(src_path: str, src_io, dest_io, dest_prefix: str, fields: list[Par
             local = os.path.join(d, "out.parquet")
             t0 = time.perf_counter()
             if puffin:
-                _, ivf, runs = index_table_external(
+                _, ivf, runs, pqb = index_table_external(
                     part, local, opts.column, k, row_group_size=opts.row_group_size,
                     compress_embedding=opts.compress_embedding, cluster_rows=opts.cluster_sort,
-                    gpu=opts.gpu)
+                    gpu=opts.gpu, pq_subspaces=opts.pq_subspaces)
                 from .format import parse
                 blob = parse(ivf)
                 md = pq.read_metadata(local)
                 assert POINTER_KEY.encode() not in (md.metadata or {})
-                rec.update(ivf=ivf, runs=runs)
+                rec.update(ivf=ivf, runs=runs, pq=pqb)
             else:
                 index_table(part, local, opts.column, k, row_group_size=opts.row_group_size,
                             compress_embedding=opts.compress_embedding,
@@ -216,11 +219,12 @@ def index_one(src_path: str, src_io, dest_io, dest_prefix: str, fields: list[Par
 
 def attach_one(io, path: str, size: int, rows: int, column: str, n_clusters: int,
                min_rows_per_cluster: int = 64, ranged_runs: bool = True,
-               copy_footer: bool = False, gpu: bool = False) -> dict | None:
+               copy_footer: bool = False, gpu: bool = False,
+               pq_subspaces: int = 0) -> dict | None:
     """Index one existing data file in place (no rewrite). Files that already
     carry a footer index are skipped, or with `copy_footer` their footer blobs
-    are copied byte for byte (migration to Puffin, no k-means). Files whose
-    embedding column has nulls are skipped."""
+    are copied byte for byte (migration to Puffin, no k-means, no PQ codes).
+    Files whose embedding column has nulls are skipped."""
     from .build import index_existing_file
     from .footer import _pointer, _read_exact
     from .format import POINTER_KEY, RUNS_POINTER_KEY
@@ -237,16 +241,17 @@ def attach_one(io, path: str, size: int, rows: int, column: str, n_clusters: int
                     "copied": True, "index_s": time.perf_counter() - t0}
     k = max(1, min(n_clusters, rows // min_rows_per_cluster))
     try:
-        ivf, runs, n = index_existing_file(io, path, column, k, ranged_runs=ranged_runs, gpu=gpu)
+        ivf, runs, n, pqb = index_existing_file(io, path, column, k, ranged_runs=ranged_runs,
+                                                gpu=gpu, pq_subspaces=pq_subspaces)
     except ValueError as e:                          # e.g. nulls in the embedding column
         return {"data_file": path, "skipped": str(e)[:80]}
     assert n == rows, (path, n, rows)
-    return {"data_file": path, "size": size, "rows": rows, "ivf": ivf, "runs": runs,
+    return {"data_file": path, "size": size, "rows": rows, "ivf": ivf, "runs": runs, "pq": pqb,
             "clusters": k, "index_s": time.perf_counter() - t0}
 
 
 def _write_puffins(tbl, column: str, entries: list[dict], max_bytes: int = 256 << 20) -> list[str]:
-    """Write `entries` (data_file, size, rows, ivf, runs) to Puffin file(s) under
+    """Write `entries` (data_file, size, rows, ivf, runs, pq) to Puffin file(s) under
     the table's metadata/ directory; returns their paths."""
     import uuid
     from .puffin import write_puffin
@@ -257,7 +262,7 @@ def _write_puffins(tbl, column: str, entries: list[dict], max_bytes: int = 256 <
     seq = tbl.metadata.last_sequence_number or 0
     groups, cur, n = [], [], 0
     for e in entries:
-        sz = len(e["ivf"]) + len(e.get("runs") or b"")
+        sz = len(e["ivf"]) + len(e.get("runs") or b"") + len(e.get("pq") or b"")
         if cur and n + sz > max_bytes:
             groups.append(cur)
             cur, n = [], 0
@@ -282,6 +287,17 @@ def _check_gpu(gpu: bool, runner: str):
         if not _gpu.available():
             raise RuntimeError("gpu=True needs cuVS, CuPy and a visible CUDA device "
                                "(pip install -e '.[gpu]')")
+
+
+def _check_pq(pq_subspaces: int, index_location: str, schema: pa.Schema | None = None,
+              column: str | None = None):
+    if pq_subspaces < 0:
+        raise ValueError(f"pq_subspaces must be >= 0, got {pq_subspaces}")
+    if pq_subspaces and index_location != "puffin":
+        raise ValueError("PQ codes are stored in Puffin files: use index_location='puffin'")
+    t = schema.field(column).type if schema is not None else None
+    if pq_subspaces and t is not None and pa.types.is_fixed_size_list(t) and t.list_size % pq_subspaces:
+        raise ValueError(f"pq_subspaces {pq_subspaces} does not divide the embedding dim {t.list_size}")
 
 
 def _quiet_stats_warnings():
@@ -362,6 +378,7 @@ def write_indexed_table(catalog, identifier: str, source, column: str, *,
                         max_workers: int = 4, ray_address: str | None = None,
                         ray_cpus_per_task: float = 2, ray_memory_gb: float = 6,
                         gpu: bool = False, ray_gpus_per_task: float = 0.1,
+                        pq_subspaces: int = 0,
                         properties: dict | None = None, log=print):
     """Index `source` and register it as `identifier` (created if missing).
 
@@ -382,15 +399,19 @@ def write_indexed_table(catalog, identifier: str, source, column: str, *,
             while it reads, indexes and uploads, but a file's GPU work takes
             well under a second; keep the share small enough that GPUs do not
             cap how many tasks run at once (about GPUs x cpus_per_task / CPUs).
+    pq_subspaces: also store each row as that many bytes of PQ codes (a
+            divisor of the embedding dim, e.g. dim / 8), which searches rank
+            on before reading exact vectors (pq.py). Puffin indexes only.
     """
     from pyiceberg.table import Table
 
     fields = [PartitionField.parse(s) for s in partition_by]
     _check_gpu(gpu, runner)
+    _check_pq(pq_subspaces, index_location)
     opts = IndexOptions(column=column, n_clusters=n_clusters, row_group_size=row_group_size,
                         compress_embedding=compress_embedding, cluster_sort=cluster_sort,
                         index_location=index_location,
-                        max_rows_per_file=max_rows_per_file, gpu=gpu)
+                        max_rows_per_file=max_rows_per_file, gpu=gpu, pq_subspaces=pq_subspaces)
     if isinstance(source, Table):
         src_io = source.io
         inputs = sorted(t.file.file_path for t in source.scan().plan_files())
@@ -402,6 +423,7 @@ def write_indexed_table(catalog, identifier: str, source, column: str, *,
         schema = pq.read_schema(f).remove_metadata()
     if column not in schema.names:
         raise KeyError(f"embedding column {column!r} not in {schema.names}")
+    _check_pq(pq_subspaces, index_location, schema, column)
 
     props = {"lakehouse_ann.n_clusters": str(n_clusters), "lakehouse_ann.row_group_size": str(row_group_size),
              "write.parquet.compression-codec": "zstd", **(properties or {})}
@@ -450,7 +472,8 @@ def write_indexed_table(catalog, identifier: str, source, column: str, *,
     # Puffin files first (not yet visible), then ONE commit that adds the data
     # files and registers their indexes, so readers never see one without the other
     entries = [{"data_file": r["dest"], "size": r["size"], "rows": r["rows"],
-                "ivf": r["ivf"], "runs": r.get("runs")} for r in done if r.get("ivf")]
+                "ivf": r["ivf"], "runs": r.get("runs"), "pq": r.get("pq")}
+               for r in done if r.get("ivf")]
     puffins = _write_puffins(dest, column, entries)
     if fresh or puffins:
         restore = _quiet_stats_warnings()
@@ -474,15 +497,17 @@ def attach_indexes(table, column: str, *, n_clusters: int = 256, runner: str = "
                    max_workers: int = 4, ray_address: str | None = None,
                    ray_cpus_per_task: float = 2, ray_memory_gb: float = 4,
                    ranged_runs: bool = True, copy_footer: bool = False,
-                   gpu: bool = False, ray_gpus_per_task: float = 0.1, log=print):
+                   gpu: bool = False, ray_gpus_per_task: float = 0.1,
+                   pq_subspaces: int = 0, log=print):
     """Index an EXISTING table in place: for every data file of the current
     snapshot that has no valid index yet, build one and store it in Puffin
     file(s). No data file is rewritten; works on tables written by any engine.
     Re-running only indexes files added (or rewritten by compaction) since.
     `copy_footer` migrates footer-embedded indexes to Puffin byte for byte.
-    `gpu` works as in write_indexed_table."""
+    `gpu` and `pq_subspaces` work as in write_indexed_table."""
     from .puffin import index_refs, ref_for, register
     _check_gpu(gpu, runner)
+    _check_pq(pq_subspaces, "puffin")
     refs = index_refs(table, column)
     files = [t.file for t in table.scan().plan_files()]
     todo = [f for f in files if ref_for(refs, f) is None]
@@ -498,12 +523,13 @@ def attach_indexes(table, column: str, *, n_clusters: int = 256, runner: str = "
         task = ray.remote(num_cpus=ray_cpus_per_task, num_gpus=ray_gpus_per_task if gpu else 0,
                           memory=int(ray_memory_gb * 1024**3), max_retries=2)(attach_one)
         results = ray.get([task.remote(table.io, p, sz, n, column, n_clusters, 64, ranged_runs,
-                                       copy_footer, gpu)
+                                       copy_footer, gpu, pq_subspaces)
                            for p, sz, n in args])
     elif runner == "local":
         with ThreadPoolExecutor(max_workers) as ex:
             results = list(ex.map(lambda a: attach_one(table.io, *a, column, n_clusters, 64,
-                                                       ranged_runs, copy_footer, gpu), args))
+                                                       ranged_runs, copy_footer, gpu, pq_subspaces),
+                                  args))
     else:
         raise ValueError(f"runner must be 'local' or 'ray', not {runner!r}")
     entries = [r for r in results if r and "ivf" in r]
@@ -527,6 +553,9 @@ def _build_args(p):
                    help="with --gpu --ray: GPUs each Ray task requests (default 0.1). A task "
                         "holds it for its whole read/index/upload, so keep it small enough "
                         "not to limit how many tasks run at once")
+    p.add_argument("--pq-subspaces", type=int, default=0, metavar="M",
+                   help="also store M bytes of PQ codes per row (M divides the embedding dim, "
+                        "e.g. dim/8); searches rank on them before reading exact vectors")
 
 
 def _runner(a):
@@ -614,7 +643,8 @@ def main(argv=None):
             runner = "ray"
         attach_indexes(cat.load_table(a.table), a.column, n_clusters=a.n_clusters, runner=runner,
                        max_workers=a.workers, ranged_runs=not a.no_ranged_runs,
-                       copy_footer=a.copy_footer, gpu=a.gpu, ray_gpus_per_task=a.gpus_per_task)
+                       copy_footer=a.copy_footer, gpu=a.gpu, ray_gpus_per_task=a.gpus_per_task,
+                       pq_subspaces=a.pq_subspaces)
         return
     source = cat.load_table(a.from_table) if a.from_table else a.input
     runner = "local"
@@ -627,7 +657,8 @@ def main(argv=None):
                         compress_embedding=not a.no_compress_embedding,
                         cluster_sort=not a.no_cluster_sort, index_location=a.index_location,
                         max_rows_per_file=a.max_rows_per_file, runner=runner,
-                        max_workers=a.workers, gpu=a.gpu, ray_gpus_per_task=a.gpus_per_task)
+                        max_workers=a.workers, gpu=a.gpu, ray_gpus_per_task=a.gpus_per_task,
+                        pq_subspaces=a.pq_subspaces)
 
 
 if __name__ == "__main__":

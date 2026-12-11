@@ -48,6 +48,9 @@ the source of the index bytes differs.
   indexes, and v3 deletion vectors use it the same way: one blob per data file.
   Each indexed file gets a `lakehouse-ann-ivf-v1` blob (the IFVI bytes) and,
   when ranged reads are possible, a `lakehouse-ann-ivf-runs-v1` blob (IFVR).
+  With `--pq-subspaces`, a `lakehouse-ann-ivf-pq-v1` blob (IFPQ, `pq.py`) adds
+  product-quantized codes of every row, bound to the IFVI blob by its CRC, that
+  searches rank on before fetching exact vectors ([cuvs §2](cuvs.md#2-pq-codes-as-a-puffin-blob)).
   Blob properties name the data file: `referenced-data-file`,
   `data-file-size-in-bytes`, `record-count`, `metric`. Data files stay
   untouched plain Parquet, so an index can be **attached to an existing
@@ -190,7 +193,10 @@ residual (as a pyarrow expression) and its deleted positions.
 ## 6. Limits
 
 * L2 distance only. Normalize vectors for cosine; the embed step does by default.
-* No product quantization; vectors are scored at full float32 precision.
+* PQ codes are optional, 8-bit, and Puffin-only. They only rank candidates:
+  results are always re-scored at full float32 precision. The query-wide
+  re-rank (`pq_rerank_scope="query"`) runs in `vector_search` only; the Daft
+  front ends re-rank per file.
 * No cross-file pruning by vector distance. Per-file centroid and radius are
   written, but tasks don't share a running top-k cutoff. A two-phase driver could use them.
 * `k` must be at least the SQL `LIMIT`, because Daft doesn't push a limit through

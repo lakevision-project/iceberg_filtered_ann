@@ -1,0 +1,22 @@
+{
+ "zstd": {
+  "build_s": 500.0,
+  "files": 50,
+  "rows": 10000000,
+  "pq_subspaces": 96,
+  "data_bytes": 28394113907,
+  "ivf_bytes": 79580400,
+  "runs_bytes": 0,
+  "pq_bytes": 999374600
+ },
+ "plain": {
+  "build_s": 545.8,
+  "files": 50,
+  "rows": 10000000,
+  "pq_subspaces": 96,
+  "data_bytes": 30808449997,
+  "ivf_bytes": 79580400,
+  "runs_bytes": 625800,
+  "pq_bytes": 999374600
+ }
+}

@@ -52,7 +52,7 @@ python -m lakehouse_ann.write index --catalog prod --dest vec.docs \
     --input 'staging/*.parquet' \
     --partition-by category --partition-by 'customer_id:truncate[200]' \
     [--n-clusters 256] [--row-group-size 512] [--max-rows-per-file 500000] \
-    [--no-compress-embedding] [--gpu] [--workers 4 | --ray [ADDRESS]]
+    [--no-compress-embedding] [--gpu] [--pq-subspaces M] [--workers 4 | --ray [ADDRESS]]
 
 # re-index an existing table into a new, partitioned one
 python -m lakehouse_ann.write index --catalog prod --from-table vec.raw --dest vec.docs \
@@ -101,7 +101,7 @@ every worker, which means object storage on a real cluster.
 
 ```bash
 python -m lakehouse_ann.write attach --catalog prod --table vec.docs --column embedding \
-    [--gpu] [--ray]
+    [--gpu] [--pq-subspaces M] [--ray]
 ```
 
 ```python
@@ -136,8 +136,9 @@ When that matters, re-index into a sorted copy later with
 | partitioning | **Partition by the columns you filter on.** Pure files are pruned by the catalog and need no filter inside. That is also the fix for filters correlated with the vectors ([design §4](design.md#4-layout-where-most-of-the-speed-comes-from)). |
 | index location | **Puffin (default)**: indexes in Puffin files next to the data, so data files stay plain and indexes can be rebuilt without rewriting them. `--index-location footer` splices the index into each data file instead, which saves one object read per file. |
 | cluster sort | **On by default; optional.** It isn't needed for correct results, but each probe then reads a few contiguous ranges instead of most of the file (about 10× less I/O in our tests). Turn it off (`--no-cluster-sort`) only if you need the file's row order for something else, such as sorting by a column to sharpen its row-group statistics. |
-| compression | Float32 embeddings barely compress (about 1% on the Granite tables), so the choice is about fetch granularity. zstd (default) means whole-row-group fetches, so keep the groups small. Uncompressed PLAIN adds IFVR exact ranged reads. |
+| compression | Float32 embeddings barely compress (about 1% on the Granite tables, 8% on LAION CLIP), so the choice is about fetch granularity. zstd (default) means whole-row-group fetches, so keep the groups small. Uncompressed PLAIN adds IFVR exact ranged reads. |
 | `--gpu` | **Use it when a GPU is there.** k-means and the row assignment run on cuVS/CuPy (`pip install -e '.[gpu]'`), about 100× faster than NumPy, so they train on every row instead of a 65,536-row sample. The index format is unchanged. With `--ray`, `--gpus-per-task` (0.1) sets each task's GPU share. |
+| `--pq-subspaces M` | **Off by default.** Also stores M bytes of PQ codes per row in the Puffin file, and searches rank probed rows on them before reading exact vectors. M must divide the dimension; dim / 8 (48 at 384, 96 at 768) keeps the codes at 1/32 of the float32 vectors. Needs `--index-location puffin`. Pays off when vector reads dominate a query ([benchmarks §9](benchmarks.md#9-pq-codes-in-puffin-laion-clip-embeddings-on-minio)). |
 
 ## Scale reference
 
@@ -153,6 +154,8 @@ On one machine (40 CPUs, local NVMe), the same rebuild of synthetic rows of
 that shape took 485 s with CPU k-means and **180 s with `--gpu`** on one H100,
 with the index stage per file down from 32 s to 8 s
 ([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine)).
+Writing 10M LAION rows × 768 dims with `--gpu --pq-subspaces 96` into a local
+MinIO took 500 s (zstd) and 546 s (PLAIN).
 
 ## Lower-level building blocks
 

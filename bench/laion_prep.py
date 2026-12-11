@@ -1,5 +1,5 @@
 """Stage the public LAION CLIP ViT-L/14 embedding sets used by the cuVS Bench
-sweep (bench/cuvs_bench/) as Parquet files of 200k rows.
+sweep (bench/cuvs_bench/) and pq_bench.py as Parquet files of 200k rows.
 
     hf download lance-format/laion2b-en-clip-vit-l14-10m --type dataset --local-dir /data/laion/l14-10m
     python bench/laion_prep.py laion10m --src /data/laion/l14-10m --out /data/laion/10m
@@ -10,8 +10,8 @@ sweep (bench/cuvs_bench/) as Parquet files of 200k rows.
             embeddings as queries, with their published exact neighbours.
             No captions or other metadata.
   laion1m   lance-format/laion-1m: 1.16M LAION rows, of which --holdout are
-            set aside as queries (embed their captions with the CLIP text
-            tower for text-to-image queries); the rest keep `id`,
+            set aside as queries (their captions are embedded with the CLIP
+            text tower by `pq_bench.py queries`); the rest keep `id`,
             `caption`, `nsfw`, `similarity`, `width`, `height` and
             `embedding`. Only those columns are fetched, not the images.
 

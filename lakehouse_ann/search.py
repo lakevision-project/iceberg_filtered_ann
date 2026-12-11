@@ -11,6 +11,8 @@ Order of work, cheapest first:
                             from each posting list BEFORE scoring, and keep
                             probing until enough clusters with matches are
                             covered (filter during ranking).
+                   With PQ codes (pq.py), rank the IVF candidates on the
+                   probed clusters' codes and keep only the best pq_rerank.
                    Price each set's vector reads (bytes + per-request cost) and
                    take exact unless IVF is clearly cheaper.
   4. Fetch       — read only the candidate vectors (byte ranges via the IFVR
@@ -75,6 +77,15 @@ class SearchConfig:
     # "auto" (Puffin, else footer), "puffin" (ignore footers), "footer"
     # (ignore Puffin). For A/B comparisons; results are correct in every mode.
     index_location: str = "auto"
+    # When the file's Puffin index has PQ codes (pq.py): rank the IVF
+    # candidates on their codes, then fetch exact vectors for only the best
+    # pq_rerank of them (at least k). Larger pq_rerank: higher recall, more
+    # vector reads. pq_rerank_scope "file" keeps the best pq_rerank of each
+    # file; "query" (iceberg.vector_search) the best pq_rerank of all files
+    # together, so exact reads no longer grow with the number of files.
+    use_pq: bool = True
+    pq_rerank: int = 100
+    pq_rerank_scope: str = "file"
 
 
 @dataclasses.dataclass
@@ -91,6 +102,9 @@ class FileStats:
     index_bytes: int = 0           # IFVI + IFVR blobs
     index_source: str = ""         # "puffin", "footer" or "" (no index)
     index_requests: int = 0        # reads made to fetch the index blobs
+    pq_scored: int = 0             # IVF candidates ranked on PQ codes
+    pq_bytes: int = 0              # PQ head + code bytes read
+    pq_requests: int = 0
     io_bytes: int | None = None    # with trace_io: every byte the task read
     io_requests: int | None = None
     ms: float = 0.0
@@ -281,13 +295,14 @@ def _filter_mask(pf: pq.ParquetFile, filter_expr, filter_cols: list[str],
 
 
 def _probe(blob: IndexBlob, q: np.ndarray, cfg: SearchConfig,
-           mask: np.ndarray | None) -> tuple[np.ndarray, int]:
+           mask: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
+    """(sorted candidate rows, probed clusters nearest first)."""
     diff = blob.centroids - q
     order = np.argsort(np.einsum("ij,ij->i", diff, diff))
     nprobe = min(cfg.nprobe, blob.n_clusters)
     if mask is None:
         parts = [blob.posting(c) for c in order[:nprobe]]
-        return np.sort(np.concatenate(parts)), nprobe
+        return np.sort(np.concatenate(parts)), order[:nprobe]
     # Same coverage the unfiltered search gets over all rows (≈ nprobe/C),
     # but measured over the MATCHING rows: a filter that is anti-correlated
     # with the query keeps probing outward instead of coming back short.
@@ -302,7 +317,66 @@ def _probe(blob: IndexBlob, q: np.ndarray, cfg: SearchConfig,
         useful += len(p) > 0
         if (useful if cfg.probe_rule == "matched" else probed) >= nprobe and got >= target:
             break
-    return np.sort(np.concatenate(parts)), probed
+    return np.sort(np.concatenate(parts)), order[:probed]
+
+
+def _read_spans(f, base: int, spans: list[tuple[int, int]], cfg: SearchConfig):
+    """Read sorted, non-overlapping (offset, length) spans at `base` + offset,
+    merging holes up to coalesce_gap. Returns (one bytes per span, bytes read, requests)."""
+    merged = _merge_ranges(spans, cfg.coalesce_gap or 0)
+
+    def read(r):
+        b = f.read_at(r[1], base + r[0])
+        if len(b) != r[1]:
+            raise IOError(f"short read: {len(b)} of {r[1]} bytes at {base + r[0]}")
+        return memoryview(b)
+
+    bufs = [read(merged[0])] if len(merged) == 1 else list(_io_pool(cfg.io_threads).map(read, merged))
+    out, j = [], 0
+    for off, ln in spans:
+        while off + ln > merged[j][0] + merged[j][1]:
+            j += 1
+        out.append(bufs[j][off - merged[j][0]:off - merged[j][0] + ln])
+    return out, sum(n for _, n in merged), len(merged)
+
+
+def _pq_shortlist(index_io, ref, blob: IndexBlob, q: np.ndarray, clusters: np.ndarray,
+                  mask: np.ndarray | None, cfg: SearchConfig, st: FileStats):
+    """(rows, approximate squared distances) of the max(k, pq_rerank)
+    candidates of `clusters` nearest to `q` by their PQ codes, rows sorted;
+    None if the file's codes were not built for `blob`. The PQ head and the
+    probed clusters' codes arrive in one batch of ranged reads."""
+    from . import pq
+    m = ref.pq_subspaces
+    hs = pq.head_size(blob.dim, m, blob.n_clusters)
+    off = blob.offsets.astype(np.int64)
+    cl = np.sort(clusters)
+    spans = [(0, hs)] + [(hs + int(off[c]) * m, int(off[c + 1] - off[c]) * m) for c in cl]
+    with index_io.new_input(ref.puffin).open() as f:
+        bufs, st.pq_bytes, st.pq_requests = _read_spans(f, ref.pq_offset, spans, cfg)
+    head = pq.parse_head(bufs[0])
+    if (head.ifvi_crc, head.n_rows, head.dim, head.n_clusters) != \
+            (blob.crc32, blob.n_rows, blob.dim, blob.n_clusters):
+        return None
+    rows, dists = [], []
+    for c, raw in zip(cl, bufs[1:]):
+        p, codes = blob.posting(c), head.codes_of(c, raw)
+        if mask is not None:
+            keep = mask[p]
+            p, codes = p[keep], codes[keep]
+        if len(p):
+            rows.append(p)
+            dists.append(pq.adc(head.table(blob.centroids[c], q), codes))
+    if not rows:
+        return np.empty(0, np.uint64), np.empty(0, np.float32)
+    rows, d = np.concatenate(rows), np.concatenate(dists)
+    st.pq_scored = len(rows)
+    r = max(cfg.k, cfg.pq_rerank)
+    if len(rows) > r:
+        keep = np.argpartition(d, r - 1)[:r]
+        rows, d = rows[keep], d[keep]
+    order = np.argsort(rows)
+    return rows[order], d[order]
 
 
 def _rows_by_row_group(md: pq.FileMetaData, rows: np.ndarray):
@@ -427,9 +501,96 @@ class _CountingReader:
         return self._src.size()
 
 
+def _plan(src, pf: pq.ParquetFile, query: np.ndarray, cfg: SearchConfig, filter_expr,
+          filter_cols, deleted, index_ref, index_io, st: FileStats, pool_src):
+    """Steps 2-3: (candidate rows, the file's IFVR runs or None, approximate
+    distances when the candidates are a PQ shortlist, else None)."""
+    md = pf.metadata
+    mask = None
+    if filter_expr is not None:
+        mask = _filter_mask(pf, filter_expr, list(filter_cols), cfg, pool_src)
+        st.filter_bytes = column_bytes(md, filter_cols)
+    if deleted is not None and len(deleted):
+        if mask is None:
+            mask = np.ones(md.num_rows, bool)
+        mask[np.asarray(deleted, dtype=np.int64)] = False
+    if mask is not None:
+        st.n_match = int(mask.sum())
+        if st.n_match == 0:
+            st.plan = "skip:no-match"
+            return np.empty(0, np.uint64), None, None
+        if st.n_match == md.num_rows:
+            mask = None              # every row qualifies: the filter is a no-op here
+
+    if index_ref is not None:
+        from .puffin import read_index_blobs
+        blob, runs, st.index_bytes, st.index_requests = read_index_blobs(index_io, index_ref)
+        st.index_source = "puffin"
+    else:
+        blob = read_index(src, md) if cfg.index_location != "puffin" else None
+        runs = read_runs(src, md) if blob is not None else None
+        st.index_bytes = blob_bytes(md)
+        if blob is not None:
+            st.index_source = "footer"
+            st.index_requests = 1 + (runs is not None)
+    if blob is not None and blob.dim != query.shape[0]:
+        raise ValueError(f"{st.path}: index dim {blob.dim} != query dim {query.shape[0]}")
+    if blob is not None and blob.n_rows != md.num_rows:
+        blob = runs = None           # index built for different contents: search exactly
+    vb = query.shape[0] * 4
+    gap = cfg.coalesce_gap or 0
+    rerank = max(cfg.k, cfg.pq_rerank)
+    use_pq = (cfg.use_pq and blob is not None and index_ref is not None
+              and getattr(index_ref, "pq_offset", None) is not None)
+    approx = None
+    if mask is None:
+        if blob is None:
+            cand, st.plan = np.arange(md.num_rows, dtype=np.uint64), "exact:no-index"
+        else:
+            cand, clusters = _probe(blob, query, cfg, None)
+            st.plan, st.clusters_probed = "ivf", len(clusters)
+            if use_pq and len(cand) > rerank:
+                short = _pq_shortlist(index_io, index_ref, blob, query, clusters, None, cfg, st)
+                if short is not None:
+                    (cand, approx), st.plan = short, "ivf+pq"
+    else:
+        exact = np.flatnonzero(mask).astype(np.uint64)
+        cand, st.plan = exact, "exact:filtered"
+        if blob is not None and st.n_match > cfg.k:
+            # Both candidate sets come from metadata alone, so price each
+            # one's vector reads before doing any. Exact is never wrong, so
+            # it wins unless IVF is clearly cheaper. PQ codes are read only
+            # when a rerank of `rerank` rows could beat exact.
+            ivf, clusters = _probe(blob, query, cfg, mask)
+            c_exact = _read_cost(md, runs, exact, vb, gap)
+            plan, ivf_approx = "ivf:filtered", None
+            if use_pq and len(ivf) > rerank and c_exact > (rerank * vb + gap) * cfg.exact_bias:
+                short = _pq_shortlist(index_io, index_ref, blob, query, clusters, mask, cfg, st)
+                if short is not None:
+                    (ivf, ivf_approx), plan = short, "ivf+pq:filtered"
+            if c_exact > _read_cost(md, runs, ivf, vb, gap) * cfg.exact_bias:
+                cand, approx, st.plan, st.clusters_probed = ivf, ivf_approx, plan, len(clusters)
+    return cand, runs, approx
+
+
+@dataclasses.dataclass
+class Shortlist:
+    """One file's PQ shortlist, for a rerank across all files of a query
+    (search_file with defer_rerank). The caller keeps the best rows of every
+    file's shortlist and hands each file its share back as `rerank`."""
+    rows: np.ndarray                 # sorted file positions, filter and deletes applied
+    approx: np.ndarray               # approximate squared L2 distances, same order
+    runs: ValueRuns | None           # the file's IFVR runs, for the exact reads
+
+    def take(self, idx: np.ndarray) -> "Shortlist":
+        idx = np.sort(idx)
+        return Shortlist(self.rows[idx], self.approx[idx], self.runs)
+
+
 def search_file(src, path: str, column: str, query: np.ndarray, cfg: SearchConfig,
                 out_schema: pa.Schema, filter_expr=None, filter_cols=(),
-                deleted: np.ndarray | None = None, index_ref=None, index_io=None) -> pa.Table:
+                deleted: np.ndarray | None = None, index_ref=None, index_io=None, *,
+                defer_rerank: bool = False, rerank: Shortlist | None = None):
     """Top-k rows of one file, as a table shaped like `out_schema` (which may
     include the embedding column and must end with `_distance`).
 
@@ -439,7 +600,11 @@ def search_file(src, path: str, column: str, query: np.ndarray, cfg: SearchConfi
 
     `index_ref` (a puffin.IndexRef, already validated against this data file)
     points at the file's index in a Puffin file, read through `index_io`.
-    Without it, the index comes from the data file's own footer, if any."""
+    Without it, the index comes from the data file's own footer, if any.
+
+    With `defer_rerank`, a file whose plan ranks on PQ codes returns its
+    Shortlist instead of a table; `rerank` then scores exactly the rows of a
+    Shortlist (no filter, index or planning work)."""
     t0 = time.perf_counter()
     counter = None
     if cfg.trace_io:
@@ -453,56 +618,13 @@ def search_file(src, path: str, column: str, query: np.ndarray, cfg: SearchConfi
     pool_src = None if counter is not None else src
     empty = out_schema.empty_table()
     try:
-        mask = None
-        if filter_expr is not None:
-            mask = _filter_mask(pf, filter_expr, list(filter_cols), cfg, pool_src)
-            st.filter_bytes = column_bytes(md, filter_cols)
-        if deleted is not None and len(deleted):
-            if mask is None:
-                mask = np.ones(md.num_rows, bool)
-            mask[np.asarray(deleted, dtype=np.int64)] = False
-        if mask is not None:
-            st.n_match = int(mask.sum())
-            if st.n_match == 0:
-                st.plan = "skip:no-match"
-                return empty
-            if st.n_match == md.num_rows:
-                mask = None          # every row qualifies: the filter is a no-op here
-
-        if index_ref is not None:
-            from .puffin import read_index_blobs
-            blob, runs, st.index_bytes, st.index_requests = read_index_blobs(index_io, index_ref)
-            st.index_source = "puffin"
+        if rerank is not None:
+            cand, runs, st.plan = rerank.rows, rerank.runs, "pq-rerank"
         else:
-            blob = read_index(src, md) if cfg.index_location != "puffin" else None
-            runs = read_runs(src, md) if blob is not None else None
-            st.index_bytes = blob_bytes(md)
-            if blob is not None:
-                st.index_source = "footer"
-                st.index_requests = 1 + (runs is not None)
-        if blob is not None and blob.dim != query.shape[0]:
-            raise ValueError(f"{path}: index dim {blob.dim} != query dim {query.shape[0]}")
-        if blob is not None and blob.n_rows != md.num_rows:
-            blob = runs = None       # index built for different contents: search exactly
-        vb = query.shape[0] * 4
-        if mask is None:
-            if blob is None:
-                cand, st.plan = np.arange(md.num_rows, dtype=np.uint64), "exact:no-index"
-            else:
-                cand, st.clusters_probed = _probe(blob, query, cfg, None)
-                st.plan = "ivf"
-        else:
-            exact = np.flatnonzero(mask).astype(np.uint64)
-            cand, st.plan = exact, "exact:filtered"
-            if blob is not None and st.n_match > cfg.k:
-                # Both candidate sets come from metadata alone, so price each
-                # one's vector reads before doing any. Exact is never wrong, so
-                # it wins unless IVF is clearly cheaper.
-                ivf, probed = _probe(blob, query, cfg, mask)
-                c_exact = _read_cost(md, runs, exact, vb, cfg.coalesce_gap or 0)
-                c_ivf = _read_cost(md, runs, ivf, vb, cfg.coalesce_gap or 0)
-                if c_exact > c_ivf * cfg.exact_bias:
-                    cand, st.plan, st.clusters_probed = ivf, "ivf:filtered", probed
+            cand, runs, approx = _plan(src, pf, query, cfg, filter_expr, filter_cols, deleted,
+                                       index_ref, index_io, st, pool_src)
+            if defer_rerank and approx is not None:
+                return Shortlist(cand, approx, runs)
         st.candidates = len(cand)
         if len(cand) == 0:
             return empty

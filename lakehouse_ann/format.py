@@ -59,6 +59,7 @@ class IndexBlob:
     file_geom: tuple[np.ndarray, float] | None = None
     seed: int = 0
     created_at_ms: int = 0
+    crc32: int = 0                   # trailer of the bytes it was parsed from; 0 if built in memory
 
     @property
     def n_clusters(self) -> int:
@@ -136,7 +137,7 @@ def parse(buf: bytes) -> IndexBlob:
 
     return IndexBlob(dim=dim, n_rows=n_rows, centroids=centroids,
                      offsets=byte_offsets // id_bytes, postings=postings,
-                     file_geom=file_geom, seed=seed, created_at_ms=created)
+                     file_geom=file_geom, seed=seed, created_at_ms=created, crc32=crc)
 
 
 # ── IFVR: where the embedding values physically sit ─────────────────────────

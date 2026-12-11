@@ -128,11 +128,13 @@ def _sorted_by_cluster(table: pa.Table, vecs: np.ndarray, blob: IndexBlob):
 
 def index_table_external(table: pa.Table, out_path: str, column: str, n_clusters: int,
                          *, row_group_size: int = 8192, seed: int = 42, cluster_rows: bool = True,
-                         compress_embedding: bool = False,
-                         gpu: bool = False) -> tuple[int, bytes, bytes | None]:
+                         compress_embedding: bool = False, gpu: bool = False,
+                         pq_subspaces: int = 0) -> tuple[int, bytes, bytes | None, bytes | None]:
     """Like index_table, but the index is NOT spliced into the file: write the
     data file as plain Parquet and return (bytes written, IFVI bytes, IFVR bytes
-    or None) for storing elsewhere, e.g. in a Puffin file (see puffin.py)."""
+    or None, IFPQ bytes or None) for storing elsewhere, e.g. in a Puffin file
+    (see puffin.py). `pq_subspaces` > 0 also encodes every row as that many
+    bytes of PQ codes (pq.py)."""
     from .footer import _write, locate_value_runs, resolve, writer_options
     from .format import serialize, serialize_runs
     vecs = embedding_matrix(table.column(column))
@@ -145,17 +147,26 @@ def index_table_external(table: pa.Table, out_path: str, column: str, n_clusters
     fs, path = resolve(out_path)
     with fs.open_output_stream(path) as f:
         f.write(raw)
-    return len(raw), serialize(blob), (serialize_runs(runs) if runs is not None else None)
+    ivf = serialize(blob)
+    return (len(raw), ivf, (serialize_runs(runs) if runs is not None else None),
+            _pq_blob(vecs, blob, ivf, pq_subspaces, gpu))
+
+
+def _pq_blob(vecs, blob, ivf: bytes, pq_subspaces: int, gpu: bool) -> bytes | None:
+    if not pq_subspaces:
+        return None
+    from . import pq
+    return pq.build(vecs, blob, ivf, pq_subspaces, gpu=gpu)
 
 
 def index_existing_file(io, path: str, column: str, n_clusters: int, *, seed: int = 42,
-                        ranged_runs: bool = True,
-                        gpu: bool = False) -> tuple[bytes, bytes | None, int]:
+                        ranged_runs: bool = True, gpu: bool = False,
+                        pq_subspaces: int = 0) -> tuple[bytes, bytes | None, int, bytes | None]:
     """Build an index for a data file that is NOT rewritten (rows stay in their
     order). Reads only the embedding column, plus, when that column is
     PLAIN + uncompressed and `ranged_runs`, the whole file once, to record IFVR
     byte runs for ranged vector reads. Returns (IFVI bytes, IFVR bytes or
-    None, row count)."""
+    None, row count, IFPQ bytes or None; see index_table_external)."""
     import pyarrow.parquet as pq
     from .footer import _leaf_index, locate_value_runs
     from .format import serialize, serialize_runs
@@ -172,7 +183,9 @@ def index_existing_file(io, path: str, column: str, n_clusters: int, *, seed: in
             f.seek(0)
             runs = locate_value_runs(f.read(), vecs, column)
     blob = build_blob(vecs, n_clusters, seed=seed, gpu=gpu)    # postings in the file's row order
-    return serialize(blob), (serialize_runs(runs) if runs is not None else None), len(vecs)
+    ivf = serialize(blob)
+    return (ivf, (serialize_runs(runs) if runs is not None else None), len(vecs),
+            _pq_blob(vecs, blob, ivf, pq_subspaces, gpu))
 
 
 def main(argv=None):
