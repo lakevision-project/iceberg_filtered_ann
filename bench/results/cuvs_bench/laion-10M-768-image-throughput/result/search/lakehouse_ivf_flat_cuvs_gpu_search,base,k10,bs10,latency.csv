@@ -1,0 +1,8 @@
+algo_name,index_name,recall,throughput,latency,nprobe,p50_ms,p95_ms,threads,iterations,load_s,load_GB
+lakehouse_ivf_flat_cuvs_gpu_search,lakehouse_ivf_flat_cuvs_gpu_search.n_clusters128.layoutplain,0.768,1408.386829278814,0.0071003220082089605,1,7.03,7.62,1,98,24.7,30.86
+lakehouse_ivf_flat_cuvs_gpu_search,lakehouse_ivf_flat_cuvs_gpu_search.n_clusters128.layoutplain,0.97,1192.117850404558,0.008388432399201465,4,8.33,8.83,1,83,24.7,30.86
+lakehouse_ivf_flat_cuvs_gpu_search,lakehouse_ivf_flat_cuvs_gpu_search.n_clusters128.layoutplain,0.99,1143.2446341361263,0.008747034275438636,8,8.64,9.12,1,80,24.7,30.86
+lakehouse_ivf_flat_cuvs_gpu_search,lakehouse_ivf_flat_cuvs_gpu_search.n_clusters256.layoutplain,0.992,977.5544254432523,0.01022960946186265,16,10.21,10.43,1,67,23.6,30.88
+lakehouse_ivf_flat_cuvs_gpu_search,lakehouse_ivf_flat_cuvs_gpu_search.n_clusters128.layoutplain,0.996,958.9980832998391,0.010427549516669276,16,10.37,10.98,1,66,24.7,30.86
+lakehouse_ivf_flat_cuvs_gpu_search,lakehouse_ivf_flat_cuvs_gpu_search.n_clusters1024.layoutplain,0.998,522.4924739035848,0.019139031659708254,128,19.05,19.36,1,36,25.2,31.0
+lakehouse_ivf_flat_cuvs_gpu_search,lakehouse_ivf_flat_cuvs_gpu_search.n_clusters128.layoutplain,1.0,520.9227298623193,0.019196705051904753,32,19.39,20.66,1,36,24.7,30.86

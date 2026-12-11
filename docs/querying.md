@@ -86,6 +86,28 @@ runner (verified in [benchmarks §5](benchmarks.md#5-native-vs-ray-runner-5m-row
 Ray helps once a query touches many files. With few files left after pruning,
 the scheduling overhead outweighs the gain.
 
+## On the GPU: the table in GPU memory
+
+```python
+from lakehouse_ann.gpu_search import GpuIndex
+gi = GpuIndex.load(tbl, "embedding", columns=("id", "title", "category"))   # once per snapshot
+gi.search(q, k=10, nprobe=32, row_filter="category = 'tech'")              # pa.Table, as in (i)
+dist, pos = gi.search_batch(Q, k=10, nprobe=32)                            # a batch of queries
+gi.take(pos, "id")                                                         # positions -> values
+```
+
+Not a front end over the kernel above, but the same search with the table
+held on the GPU (`pip install -e '.[gpu]'`): `load` reads every data file of a
+snapshot once and turns each file's stored IVF index into a cuVS IVF-Flat
+index with the same centroids and clusters. Searches then read no object
+storage and return the rows (i) returns at the same `nprobe`. Filters are
+planned by pyiceberg as in (i); a residual filter is scored exactly over the
+matching rows, and positional deletes are left out at load. Results carry
+only the columns cached at load. GPU memory is about the table's vector bytes,
+and the index does not see commits after its snapshot. Set an RMM pool as the
+device memory resource (see the module docstring) for single-query latency.
+Details and numbers: [cuvs.md §3](cuvs.md#3-search-on-the-gpu).
+
 ## Semantics
 
 1. **A WHERE directly on the source is evaluated during ranking.** A WHERE

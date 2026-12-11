@@ -366,6 +366,69 @@ NumPy build, unchanged, and `--gpu`.
 
 The bars of the build plot; raw CSVs and the latency plot are in `bench/results/cuvs_bench/`.
 
+## 9. Vector search on the GPU (cuVS), 10M LAION image embeddings
+
+```bash
+# after §8.1 (prep, and the lakehouse_ivf_flat_cuvs build); same environment
+export NUMPY_MADVISE_HUGEPAGE=0
+LAKE="numactl -N 0 --preferred=0 python bench/cuvs_bench/lakehouse.py"
+RUN="$LAKE run --backend-config bench/cuvs_bench/backend.example.yaml --dataset-path /data/cuvs_bench --groups base -k 10 --search"
+$RUN --dataset laion-10M-768-image --algorithms lakehouse_ivf_flat_cuvs_gpu_search -bs 1 -m latency
+$RUN --dataset laion-10M-768-image-throughput --algorithms lakehouse_ivf_flat_cuvs_gpu_search -bs 10 -m throughput -t 1:8
+$RUN --dataset laion-10M-768-image-throughput --algorithms lakehouse_ivf_flat_cuvs -bs 10 -m throughput -t 4
+$LAKE plot --dataset laion-10M-768-image --dataset-path /data/cuvs_bench --output-filepath plots/latency \
+    --algorithms lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs_gpu_search --groups base \
+    -k 10 -bs 1 --mode latency --time-unit ms --y-scale log --x-start 0.5 --search
+$LAKE plot --dataset laion-10M-768-image-throughput --dataset-path /data/cuvs_bench --output-filepath plots/throughput \
+    --algorithms lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs_gpu_search --groups base \
+    -k 10 -bs 10 --mode throughput --y-scale log --x-start 0.5 --search
+```
+
+`lakehouse_ivf_flat_cuvs_gpu_search` searches §8.1's `lakehouse_ivf_flat_cuvs`
+tables from GPU memory with `lakehouse_ann.gpu_search.GpuIndex`
+([cuvs.md §3](cuvs.md#3-search-on-the-gpu)). Each data file's stored centroids
+and clusters become a cuVS IVF-Flat index, so it returns the CPU reader's rows
+at the same nprobe: recall is identical at all 30 points. Both readers run
+cuVS Bench's two search modes, with the loop of its C++ benchmark
+(`_run` in `bench/cuvs_bench/lakehouse.py`):
+
+* **Latency mode** (`-m latency`): one thread, one query per batch; latency is
+  the time per batch. The CPU points are §8.1's run.
+* **Throughput mode** (`-m throughput`): `-t` threads pipeline batches of 10
+  queries; each thread starts at its own batch and steps by the thread count,
+  and QPS is all queries over the end-to-end time. GPU at 1, 2, 4 and 8
+  threads, each with its own CUDA stream; the CPU reader at 4 threads, its
+  best of 1, 4, 16 and 32 in a calibration run.
+* **Queries and timing**: §8.1's 50 queries in both modes. Throughput results
+  go to a second cuVS Bench dataset name because its result files aren't named
+  by mode. As in cuVS Bench, a 1 s warm-up, then a run of at least 0.5 s; here
+  every run also answers each query at least once, so recall covers all 50.
+  The GPU load is not in the search time: 24–27 s per table to read its 31 GB
+  from MinIO and build the cuVS indexes (`load_s` in the CSVs). One H100 NVL
+  with an RMM pool, NUMA-pinned.
+
+![latency mode: CPU reader vs GPU search](../bench/results/cuvs_bench/plots/gpu_search/latency/search-laion-10M-768-image-k10-batch_size1.png)
+
+| recall band | CPU reader (ms) | GPU (ms) | speed-up |
+|---|---:|---:|---:|
+| 80–90% | 688 | 7.0 | 99× |
+| 90–95% | 765 | 7.1 | 108× |
+| 95–99% | 828 | 7.1 | 117× |
+| ≥ 99% | 4,580 | 7.2 | 638× |
+
+![throughput mode: CPU reader vs GPU search](../bench/results/cuvs_bench/plots/gpu_search/throughput/search-laion-10M-768-image-throughput-k10-batch_size10.png)
+
+| recall band | CPU reader (QPS) | GPU (QPS) | speed-up |
+|---|---:|---:|---:|
+| 80–90% | 1.71 | - | - |
+| 90–95% | - | - | - |
+| 95–99% | 1.36 | 1,192 | 878× |
+| ≥ 99% | 0.31 | 825 | 2,696× |
+
+Averages of each plot's Pareto-frontier points in each recall band. On the
+GPU, QPS falls with every thread added (cuvs.md §3), so its whole throughput
+frontier is one thread. Raw CSVs and `results.md` are in `bench/results/cuvs_bench/`.
+
 ---
 
 ## Reproducing on your own data

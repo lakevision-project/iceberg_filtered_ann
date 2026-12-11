@@ -83,6 +83,13 @@ Runnable versions are `examples/01_pyiceberg.py` … `examples/04_ray.py`. The
 semantics (what is pushed down, `k` vs `LIMIT`, time travel, deletes) are covered in
 [docs/querying.md](docs/querying.md).
 
+With a GPU, a table that fits in its memory can also be searched from there
+(`lakehouse_ann.gpu_search.GpuIndex`, cuVS IVF-Flat over the same per-file
+indexes, same results as (i)): 7 ms per query on 10M LAION embeddings, 99–638×
+faster than reading object storage, in a
+[cuVS Bench](docs/benchmarks.md#9-vector-search-on-the-gpu-cuvs-10m-laion-image-embeddings)
+sweep. See [docs/querying.md](docs/querying.md#on-the-gpu-the-table-in-gpu-memory).
+
 ## Writing an indexed table
 
 There are two steps: **embed**, then **index + register**. Both run on one machine or on Ray.
@@ -159,7 +166,7 @@ its own is in [docs/why-daft.md](docs/why-daft.md).
 The index itself is engine-neutral: every file stays plain Parquet. For what
 Spark, Trino, DuckDB or any other engine would add to search it fast, see
 [docs/other-engines.md](docs/other-engines.md). For GPU acceleration with NVIDIA
-cuVS (index builds, implemented; compressed codes and batched filtered search, proposed), see
+cuVS (index builds and search from GPU memory, implemented; compressed codes and CAGRA, proposed), see
 [docs/cuvs.md](docs/cuvs.md).
 
 ## Quick start
@@ -169,7 +176,7 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e ".[test]"          # core; add ,ray and/or ,embed and/or ,gpu for those modes
 python bench/make_data.py --out data          # synthetic 1M x 128, ~1 min
 python bench/iceberg_demo.py                  # local SQLite catalog + the pyiceberg demo
-pytest -q                                     # 54 tests, no network (data-dependent ones skip without the two steps above, GPU ones without cuVS)
+pytest -q                                     # 65 tests, no network (data-dependent ones skip without the two steps above, GPU ones without cuVS)
 python examples/01_pyiceberg.py               # ... 02_daft, 03_sql, 04_ray
 examples/write_local.sh                       # embed -> index -> register -> query
 ```
@@ -188,13 +195,14 @@ lakehouse_ann/   format.py              IFVI/IFVR index blobs
                  iceberg.py             (i)   pyiceberg-only vector_search
                  source.py              (ii)  Daft DataSource over a glob of indexed files
                  iceberg_sql.py         (ii)/(iii)/(iv)  Daft DataSource planned by pyiceberg, ann_sql
+                 gpu_search.py          a table snapshot in GPU memory, searched with cuVS IVF-Flat
                  embed.py  write.py     write path: embed, index, register, attach (local or Ray)
 examples/        one script per query mode, write-path scripts, remote catalog
 bench/           synthetic data, local benchmarks, SQL demo, Ray benchmark, GPU build benchmark, results/*.json
-                 cuvs_bench/            lakehouse-ann as a cuVS Bench backend (build/search Pareto sweeps)
+                 cuvs_bench/            lakehouse-ann as a cuVS Bench backend (build/search Pareto, CPU and GPU search)
 deploy/          Ray on Kubernetes: manifest, deploy script, Dockerfile
 docs/            design, querying, writing, benchmarks, why Daft, other engines, cuVS
-tests/           format, footer, kernel, writer, all front ends, write path
+tests/           format, footer, kernel, writer, all front ends, write path, GPU build and search
 ```
 
 ## Status and limits

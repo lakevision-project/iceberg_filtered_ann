@@ -2,18 +2,21 @@
 
 [cuVS](https://github.com/rapidsai/cuvs) is NVIDIA's GPU library for vector
 search and clustering (k-means, IVF-Flat, IVF-PQ, CAGRA, brute force). This
-page describes where it plugs into lakehouse-ann. **§1 (GPU index build) is
-implemented and measured** on one 4 × H100 NVL machine with cuVS 26.10
-([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine)),
-including a [cuVS Bench](https://github.com/NVIDIA/cuvs/tree/main/python/cuvs_bench)
-build and search Pareto sweep on 10M public LAION embeddings
-([§8.1](benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings));
-§2–§4 are still proposals.
+page describes where it plugs into lakehouse-ann. **§1 (GPU index build) and
+§3 (GPU search) are implemented and measured** on one 4 × H100 NVL machine
+with cuVS 26.10 ([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine)),
+including [cuVS Bench](https://github.com/NVIDIA/cuvs/tree/main/python/cuvs_bench)
+sweeps on 10M public LAION embeddings: build and search Pareto
+([§8.1](benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings))
+and GPU search in latency and throughput modes
+([§9](benchmarks.md#9-vector-search-on-the-gpu-cuvs-10m-laion-image-embeddings));
+§2 and §4 are still proposals.
 
 The short version: the index *format* stays engine- and hardware-neutral
 ([other engines](other-engines.md)). A GPU-built index is the same IFVI blob a
 CPU build writes, so nothing on the read path needs a GPU. cuVS is a fast way
-to **build** those indexes, and could **search** them where GPUs are available.
+to **build** those indexes, and to **search** them from GPU memory where GPUs
+are available, with the same results as the CPU reader.
 
 ```bash
 pip install -e '.[gpu]'            # cuvs-cu13 26.10 + cupy-cuda13x (CUDA 13; see requirements-gpu.txt)
@@ -32,7 +35,8 @@ python -m lakehouse_ann.write attach ... --gpu
 | query: score | L2 over candidates, per-file top-k, merge | small for one query |
 
 Queries are bandwidth-bound on object storage, and index builds are
-compute-bound. §1 targets the second cost; §2–§4 the first.
+compute-bound. §1 targets the second cost; §2–§4 the first, and §3 removes it
+for tables that fit in GPU memory.
 
 ## 1. Build indexes on GPU
 
@@ -101,27 +105,55 @@ don't understand the codes fall back to the IVF blob or an exact scan. For a
 community standard, the codebook and code layout would need to be stable and
 documented, so that CPU-only readers can score them too.
 
-## 3. Filtered and batched scoring on GPU
+## 3. Search on the GPU
 
-*Medium effort; pays for batches of queries.*
+*Implemented: `lakehouse_ann.gpu_search.GpuIndex`. No format change.*
 
-The per-file row mask we already build from the predicate and the deleted
-positions is a bitset, so filter-during-ranking
-([design §3](design.md#3-why-filter-during-ranking)) maps onto cuVS filtered
-search. In the cuVS 26.10 Python API, `ivf_flat.search` and `cagra.search`
-take `filter=` (a bitset), `brute_force.search` takes `prefilter=`, and
-`ivf_pq.search` takes no filter.
+```python
+from lakehouse_ann.gpu_search import GpuIndex
+gi = GpuIndex.load(tbl, "embedding", columns=("id", "category"))   # once per snapshot
+gi.search(q, k=10, nprobe=8, row_filter="category = 'tech'")        # pa.Table, like vector_search
+dist, pos = gi.search_batch(Q, k=10, nprobe=8)                      # a batch: (n, k) arrays
+```
 
-Where a GPU helps:
+`load` reads a table snapshot once and keeps it in GPU memory as one cuVS
+IVF-Flat index per data file, made from the file's stored index: the stored
+centroids are written into an empty cuVS index, and `ivf_flat.extend` puts each
+row in its nearest centroid's list, which is how the stored lists were built.
+Probing `nprobe` clusters per file then returns the rows `vector_search`
+returns at the same `nprobe`, and queries read no object storage.
 
-* **batches of queries** against the same files (recommendations, deduplication,
-  evaluation runs): read a file's candidates once, score many queries;
-* **exact scans of the files left after pruning**, with the Parquet decode
-  also on GPU.
+* **Load**: with the PLAIN layout, the IFVR byte runs give each row's vector
+  offset, so vectors are fetched as large parallel ranged reads instead of
+  through Parquet decoding. A 10M × 768 table (31 GB) loads in 24–27 s from the
+  local MinIO, and takes about that much GPU memory.
+* **Filters**: pyiceberg plans `row_filter` as for `vector_search`, so pruned
+  files are skipped. A file with a residual filter is searched exactly over
+  its matching rows, passed to cuVS as a bitset (`ivf_flat.search(filter=)`).
+  Positional deletes are left out at load.
+* **Streams**: a single query is one small cuVS search per file. It is bound
+  by launching those searches, not by the GPU. Spreading the files over 8 CUDA
+  streams cuts a query on 50 files from 26 ms to 7 ms. This needs an RMM pool
+  as the device memory resource, as cuVS Bench sets, because `cudaFree`
+  serializes the streams. Large batches run on one stream, since overlapping
+  searches that each fill the GPU is slower.
+* **Threads don't add throughput**: QPS falls with every extra Python thread,
+  also with a single stream per thread, so batching is how to get more
+  queries per second.
 
-For a single interactive query, transfer and kernel-launch overhead likely
-outweigh the gain, because object-storage reads dominate. Open question: how
-to search many small per-file indexes, each with its own bitset, in one call.
+In cuVS Bench's latency and throughput modes on 10M LAION embeddings
+([benchmarks §9](benchmarks.md#9-vector-search-on-the-gpu-cuvs-10m-laion-image-embeddings)),
+with the same recall at every point, a query takes 7 ms on the GPU against
+0.7–4.6 s for the CPU reader, which reads object storage (99–638× per recall
+band). At batch size 10, throughput is 825–1,192 QPS on the GPU against 0.31–1.36 for the CPU reader (878–2,696× per recall band).
+
+More cuVS 26.10 findings, from this part:
+
+* `Resources(stream=cupy_stream.ptr)`, the documented way to use a CuPy stream,
+  casts the Python `int` object rather than its value to `cudaStream_t`, and
+  the next search crashes. `GpuIndex` sets the stream with the C API's
+  `cuvsStreamSet` instead.
+* `ivf_flat.search` holds the GIL for the whole call.
 
 ## 4. CAGRA as an alternative per-file index
 
@@ -157,7 +189,11 @@ implementation of the same per-file kernel.
 4. A filter argument for `ivf_pq.search` in Python, like `ivf_flat` and `cagra`;
    and how filtered search holds up at 0.1–1% selectivity.
 5. Searching a batch of queries across many small indexes in one launch, each
-   with its own filter bitset.
+   with its own filter bitset. Per-file calls cost about 0.1 ms each to launch,
+   which is most of a single query's 7 ms on 50 files.
+6. `Resources(stream=ptr)` in Python should cast the pointer value
+   (`<cudaStream_t><uintptr_t>stream`); today it passes the `int` object's
+   address. And could `ivf_flat.search` release the GIL while it runs?
 
 ## Status and next steps
 
@@ -168,5 +204,7 @@ implementation of the same per-file kernel.
    closed). In the same cuVS Bench sweep with 96-byte codes, the build was
    3–4× slower than the flat GPU build and the search Pareto frontier did not
    improve on local object storage.
-3. Batched filtered scoring (§3), if batch workloads matter.
+3. GPU search (§3): done, measured with cuVS Bench's latency and throughput
+   modes on 10M LAION embeddings. Next: tables larger than one GPU's memory
+   (a subset of files per GPU, or several GPUs), and fewer launches per query.
 4. CAGRA (§4) only after the above, as a comparison point.
