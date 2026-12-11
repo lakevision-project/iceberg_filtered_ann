@@ -460,38 +460,48 @@ class _CpuSearcher:
 
 
 @functools.cache
-def _rmm_pool():
-    """An RMM pool as the device memory resource, as cuVS Bench sets for its cuVS algorithms."""
+def _device_memory():
+    """cudaMallocAsync as the device memory resource: stream-ordered, like the
+    RMM pool cuVS Bench sets, without the pool's per-stream free lists, which
+    slow every later search down once many threads' streams have searched."""
     import rmm
-    rmm.mr.set_current_device_resource(
-        rmm.mr.PoolMemoryResource(rmm.mr.CudaMemoryResource(), initial_pool_size=2 << 30))
+    rmm.mr.set_current_device_resource(rmm.mr.CudaAsyncMemoryResource())
 
 
 class _GpuSearcher:
     """lakehouse_ann.gpu_search.GpuIndex: the table loaded into GPU memory once
     (timed, reported as load_s and load_GB), then every batch is one
     search_batch on the thread's own CUDA stream, as cuVS Bench gives each
-    benchmark thread a stream. Queries read no object storage."""
+    benchmark thread a stream. With `dynamic_batching`, the threads' batches
+    go through one gpu_search.Batcher instead, which runs the queued ones
+    together. Queries read no object storage."""
 
     def __init__(self, tbl, column):
         import cupy as cp
 
         from lakehouse_ann.gpu_search import GpuIndex
-        _rmm_pool()
+        _device_memory()
         self.cp = cp
-        self.streams = []
+        self.streams, self.batcher = [], None
         self.gi = GpuIndex.load(tbl, column, columns=("id",), file_workers=8)
         self.ids = self.gi.columns["id"].to_numpy()
         print(f"[lakehouse] {'.'.join(tbl.name())}: {self.gi.n_rows:,} rows in GPU memory, loaded in "
               f"{self.gi.load_seconds:.1f}s ({self.gi.bytes_read / 1e9:.1f} GB read)", flush=True)
 
     def prepare(self, k, params, threads):
+        from lakehouse_ann.gpu_search import Batcher
         self.k, self.nprobe = k, params.get("nprobe", 8)
+        if self.batcher is not None:
+            self.batcher.close()
+        self.batcher = Batcher(self.gi, k, self.nprobe) if params.get("dynamic_batching") else None
         while len(self.streams) < threads:
             self.streams.append(self.cp.cuda.Stream(non_blocking=True))
 
     def __call__(self, t, batch):
-        dist, pos = self.gi.search_batch(batch, self.k, self.nprobe, stream=self.streams[t])
+        if self.batcher is not None:
+            dist, pos = self.batcher.search(batch)
+        else:
+            dist, pos = self.gi.search_batch(batch, self.k, self.nprobe, stream=self.streams[t])
         return np.where(pos >= 0, self.ids[np.maximum(pos, 0)], -1), dist
 
     def reset(self):
@@ -501,6 +511,8 @@ class _GpuSearcher:
         return {"load_s": round(self.gi.load_seconds, 1), "load_GB": round(self.gi.bytes_read / 1e9, 2)}
 
     def close(self):
+        if self.batcher is not None:
+            self.batcher.close()
         self.gi.close()
         self.gi = None
         self.cp.get_default_memory_pool().free_all_blocks()
@@ -600,7 +612,12 @@ def cmd_summary(a) -> None:
         for _, b in builds.iterrows():
             lines.append(f"| {b['index_name']} | {b['time']:.0f} | {b['files']} | {b['rows']:,} | "
                          f"{(b['ivf_bytes'] + b['runs_bytes']) / 1e6:.0f} | {b['data_bytes'] / 1e9:.1f} |")
-    params = ["n_clusters", "nprobe", "threads"]
+    params = ["n_clusters", "nprobe", "threads"] + (["dynamic_batching"] if "dynamic_batching" in raw else [])
+
+    def cell(r, col):
+        if pd.isna(r[col]):
+            return ""
+        return ("yes" if r[col] in (True, "True") else "no") if col == "dynamic_batching" else str(int(r[col]))
 
     def num(r, col, fmt):
         return "-" if col not in r or pd.isna(r[col]) else format(r[col] / (1e6 if col == "total_bytes" else 1), fmt)
@@ -609,7 +626,7 @@ def cmd_summary(a) -> None:
               + " | recall@10 | QPS | latency ms | MB/query | requests/query | GPU load s |",
               "|---|" + "---:|" * (len(params) + 6)]
     for _, r in raw.sort_values(["algo_name", *params]).iterrows():
-        cells = ["" if pd.isna(r[c]) else str(int(r[c])) for c in params]
+        cells = [cell(r, c) for c in params]
         lines.append(f"| {r['algo_name']} | " + " | ".join(cells)
                      + f" | {r['recall']:.3f} | {r['throughput']:.3f} | {r['latency'] * 1e3:.1f} | "
                      f"{num(r, 'total_bytes', '.0f')} | {num(r, 'total_requests', '.0f')} | {num(r, 'load_s', '.0f')} |")

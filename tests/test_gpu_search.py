@@ -13,6 +13,8 @@ device, and is skipped otherwise. What is pinned down:
                  exactly
   5. deletes     positionally deleted rows are never returned
   6. streams     threads searching on their own CUDA streams get the same rows
+  7. batcher     threads searching through a Batcher get the same rows, from
+                 shared batches of at most max_batch queries
 
 Run from the repo root:  .venv/bin/pytest -q tests/test_gpu_search.py
 """
@@ -139,6 +141,42 @@ def test_threads_on_their_own_streams(table):
     for th in threads:
         th.join()
     assert got.tolist() == want.tolist()
+
+
+def test_batcher_shares_batches_between_threads(table, monkeypatch):
+    import threading
+    import time
+
+    from lakehouse_ann.gpu_search import Batcher
+    _, tbl, src = table
+    gi = _load(tbl)
+    Q = _queries(src, n=40)
+    _, want = gi.search_batch(Q, k=10, nprobe=4)
+    sizes, real = [], gi.search_batch
+
+    def spy(q, *a, **kw):
+        if not sizes:
+            time.sleep(0.2)                            # the other threads queue up meanwhile
+        sizes.append(len(q))
+        return real(q, *a, **kw)
+
+    monkeypatch.setattr(gi, "search_batch", spy)
+    got = np.zeros_like(want)
+    with Batcher(gi, k=10, nprobe=4, max_batch=6) as b:
+        def work(t):
+            for i in range(t, len(Q), 8):
+                got[i] = b.search(Q[i])[1][0]
+
+        threads = [threading.Thread(target=work, args=(t,)) for t in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert b.search(Q[:2])[1].tolist() == want[:2].tolist()
+    assert got.tolist() == want.tolist()
+    assert sum(sizes) == len(Q) + 2 and 1 < max(sizes) <= 6
+    with pytest.raises(RuntimeError, match="closed"):
+        b.search(Q[0])
 
 
 @pytest.mark.parametrize("columns", [("id", "category"), ("id",)])

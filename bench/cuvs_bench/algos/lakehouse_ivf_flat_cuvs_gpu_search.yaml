@@ -15,7 +15,10 @@
 #
 # Search parameters
 # -----------------
-# nprobe       clusters probed per data file
+# nprobe            clusters probed per data file
+# dynamic_batching  run the benchmark threads' queued batches together as one
+#                   search_batch (gpu_search.Batcher), as cuVS's dynamic
+#                   batching does; false: each thread searches on its own stream
 #
 # Constraints
 # -----------
@@ -35,9 +38,11 @@ groups:
       layout: [plain]
     search:
       nprobe: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+      dynamic_batching: [false, true]
   test:
     build:
       n_clusters: [256]
       layout: [plain]
     search:
       nprobe: [4, 16]
+      dynamic_batching: [false, true]

@@ -29,9 +29,16 @@ storage at all; a batch of queries is scored by one cuVS call per file.
            filter columns from the file.
   streams  a small batch is launch bound (one cuVS call per file), so the
            files are spread over `streams` CUDA streams. cuVS takes its
-           search workspace from RMM, and cudaFree serializes streams: set an
-           RMM pool (rmm.mr.PoolMemoryResource) as the device resource, as
-           cuVS Bench does, or the streams do not overlap.
+           search workspace from RMM, and cudaFree serializes streams: set a
+           stream-ordered device resource, rmm.mr.CudaAsyncMemoryResource
+           (cudaMallocAsync), or the streams do not overlap. RMM's
+           PoolMemoryResource overlaps them too, but keeps a free list per
+           stream and slows down once many streams have searched.
+  batching search_batch holds the GIL while it issues its cuVS calls, so
+           threads calling it take turns. Batcher gathers the queries of
+           concurrent callers into one search_batch, as cuVS's dynamic
+           batching does, so many callers with a query each get the
+           throughput of one large batch.
 
 A GpuIndex is a snapshot: it does not see later commits. GPU memory is about
 the table's raw vector bytes (rows x dim x 4) plus the centroids.
@@ -41,6 +48,7 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import functools
+import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -57,7 +65,7 @@ from .footer import read_index, read_runs
 from .format import IndexBlob, ValueRuns
 from .search import DISTANCE_COL, SearchConfig, _filter_mask
 
-__all__ = ["GpuIndex"]
+__all__ = ["Batcher", "GpuIndex"]
 
 _RANGE_GAP = 1 << 20          # merge vector byte runs closer than this into one read
 _RANGE_CHUNK = 16 << 20       # and split reads into pieces of at most this size
@@ -445,3 +453,95 @@ class GpuIndex:
         for f in self.files:
             f.index = None
         self._res.clear()
+
+
+_STOP = object()
+
+
+@dataclasses.dataclass
+class _Request:
+    queries: np.ndarray
+    done: threading.Event = dataclasses.field(default_factory=threading.Event)
+    dist: np.ndarray | None = None
+    pos: np.ndarray | None = None
+    error: BaseException | None = None
+
+
+class Batcher:
+    """Concurrent searches of one GpuIndex, batched (see module doc).
+
+        with Batcher(gi, k=10, nprobe=8) as b:     # then, from any thread:
+            dist, pos = b.search(q)                # gi.search_batch(q, 10, 8)
+
+    A dispatcher thread takes every queued query, up to `max_batch` once it
+    has more than one caller's, and runs them as one search_batch on its own
+    stream; each caller waits for its rows. A lone caller pays a thread
+    handoff over calling search_batch itself."""
+
+    def __init__(self, index: GpuIndex, k: int = 10, nprobe: int = 8, *, max_batch: int = 1024):
+        cp, _, _, _ = _modules()
+        self.index, self.k, self.nprobe, self.max_batch = index, k, nprobe, max(1, max_batch)
+        self._stream = cp.cuda.Stream(non_blocking=True)
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._thread = threading.Thread(target=self._dispatch, name="gpu-search-batcher", daemon=True)
+        self._thread.start()
+
+    def search(self, queries) -> tuple[np.ndarray, np.ndarray]:
+        """index.search_batch(queries, k, nprobe), batched with concurrent calls."""
+        req = _Request(np.ascontiguousarray(np.atleast_2d(np.asarray(queries, dtype=np.float32))))
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Batcher is closed")
+            self._queue.put(req)
+        req.done.wait()
+        if req.error is not None:
+            raise req.error
+        return req.dist, req.pos
+
+    def _dispatch(self) -> None:
+        held = None
+        while True:
+            req = held if held is not None else self._queue.get()
+            held = None
+            if req is _STOP:
+                return
+            batch, n = [req], len(req.queries)
+            while n < self.max_batch:
+                try:
+                    nxt = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if nxt is _STOP or n + len(nxt.queries) > self.max_batch:
+                    held = nxt
+                    break
+                batch.append(nxt)
+                n += len(nxt.queries)
+            try:
+                q = batch[0].queries if len(batch) == 1 else np.concatenate([r.queries for r in batch])
+                dist, pos = self.index.search_batch(q, self.k, self.nprobe, stream=self._stream)
+                i = 0
+                for r in batch:
+                    r.dist, r.pos = dist[i:i + len(r.queries)], pos[i:i + len(r.queries)]
+                    i += len(r.queries)
+            except BaseException as e:
+                for r in batch:
+                    r.error = e
+            for r in batch:
+                r.done.set()
+
+    def close(self) -> None:
+        """Finish the queued searches and stop the dispatcher."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._queue.put(_STOP)
+        self._thread.join()
+
+    def __enter__(self) -> Batcher:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
