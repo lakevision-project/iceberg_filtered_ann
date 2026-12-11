@@ -1,7 +1,8 @@
 # Benchmarks
 
-Eight experiments, from a laptop to a 50M-row table on a Ray cluster, and a GPU
-index build on one machine. Unless noted:
+Eight experiments, from a laptop to a 50M-row table on a Ray cluster, and GPU
+index builds on one machine (a 50M-row rebuild, and a cuVS Bench sweep on 10M
+public LAION embeddings). Unless noted:
 k = 10, L2 distance, and recall@10 against **exact** search over the same rows and
 the same filter. Raw results are in `bench/results/`.
 
@@ -309,6 +310,86 @@ queries, no I/O):
 * The JSON also records each table's query latency (35 s and 37 s median). Those
   numbers aren't comparable: other GPU jobs ran during the GPU table's queries.
   The two tables share a layout, so they read the same bytes at the same nprobe.
+
+### 8.1 Build and search Pareto with cuVS Bench, 10M LAION image embeddings
+
+```bash
+python bench/laion_prep.py laion10m --src /data/laion/l14-10m --out /data/laion/10m
+export PYTHONPATH=.:/path/to/cuvs/python/cuvs_bench    # NVIDIA/cuvs @ 8e47c3f, + click matplotlib pandas pyyaml
+python bench/cuvs_bench/lakehouse.py prep --data /data/laion/10m --n 50 \
+    --dataset-path /data/cuvs_bench --dataset laion-10M-768-image
+NUMPY_MADVISE_HUGEPAGE=0 numactl -N 0 --preferred=0 \
+python bench/cuvs_bench/lakehouse.py run --backend-config bench/cuvs_bench/backend.example.yaml \
+    --dataset laion-10M-768-image --dataset-path /data/cuvs_bench \
+    --algorithms lakehouse_ivf_flat_numpy,lakehouse_ivf_flat_cuvs --groups base -k 10 -bs 1 -m latency
+python bench/cuvs_bench/lakehouse.py plot --dataset laion-10M-768-image --dataset-path /data/cuvs_bench \
+    --output-filepath plots --algorithms lakehouse_ivf_flat_numpy,lakehouse_ivf_flat_cuvs \
+    -k 10 -bs 1 --mode throughput --y-scale log --x-start 0.5 --build --search
+```
+
+[cuVS Bench](https://github.com/NVIDIA/cuvs/tree/main/python/cuvs_bench) runs
+an algorithm's build × search parameter grid from a YAML file, scores each
+point against ground truth, keeps the Pareto frontier and draws the plots below.
+`bench/cuvs_bench/lakehouse.py` plugs lakehouse-ann into it as a backend, the way
+its OpenSearch and Elasticsearch backends plug in, so the sweep, recall, CSV
+export and plots are cuVS Bench's own code. The two algorithms
+(`bench/cuvs_bench/algos/`) differ only in the k-means engine: the upstream
+NumPy build, unchanged, and `--gpu`.
+
+* **Data**: the first 10M LAION-2B-en CLIP ViT-L/14 image embeddings
+  ([lance-format/laion2b-en-clip-vit-l14-10m](https://huggingface.co/datasets/lance-format/laion2b-en-clip-vit-l14-10m)),
+  768 dims, unit-normalized, 50 files of 200k rows. PLAIN embeddings with IFVR
+  byte runs, 512-row groups, Puffin, on a MinIO container on the same machine.
+* **Queries**: 50 of the set's published held-out image embeddings
+  (image-to-image), exact top-10 computed on the GPU. It agrees with the
+  set's published neighbours on 99.9% of them.
+* **Sweep**: 128, 256, 512 and 1024 clusters per file; nprobe 1 to 256, but at
+  most a quarter of a file's clusters (a search constraint, like cuVS Bench's
+  `nprobe <= nlist` for its own IVF indexes), so each point reads about the
+  same share of the table across cluster counts.
+* **Timing**: one query at a time (batch size 1), so QPS is 1 / mean latency.
+  Build time is the whole `write_indexed_table`: read the staged Parquet,
+  k-means, cluster sort, Parquet + Puffin, upload; 4 files at a time, one H100,
+  NUMA-pinned with `NUMPY_MADVISE_HUGEPAGE=0`. Another tenant's Milvus
+  processes were using CPU on the host during the run.
+
+Raw CSVs, `results.md` and the latency plot are in `bench/results/cuvs_bench/`.
+
+![search Pareto, CPU vs GPU build](../bench/results/cuvs_bench/plots/cpu_vs_gpu/throughput/search-laion-10M-768-image-k10-batch_size1.png)
+
+![build time per recall band, CPU vs GPU build](../bench/results/cuvs_bench/plots/cpu_vs_gpu/throughput/build-laion-10M-768-image-k10-batch_size1.png)
+
+| clusters per file | CPU k-means (NumPy) | GPU k-means (cuVS) | |
+|---|---|---|---|
+| 128 | 481 s | 204 s | 2.4× |
+| 256 | 718 s | 205 s | 3.5× |
+| 512 | 1,191 s | 136 s | 8.8× |
+| 1024 | 2,135 s | 240 s | 8.9× |
+
+| best QPS at recall ≥ | 0.80 | 0.90 | 0.95 | 0.99 |
+|---|---|---|---|---|
+| CPU build | 1.47 (512, nprobe 2) | 1.30 (512, 4) | 1.11 (512, 8) | 0.55 (1024, 32) |
+| GPU build | 1.50 (512, 2) | 1.31 (512, 4) | **1.30** (256, 4) | 0.55 (256, 16) |
+
+* **Build time grows with the cluster count on the CPU and stays flat on the
+  GPU.** NumPy k-means is linear in k: the median per-file index stage goes
+  from 31 s at 128 clusters to 160 s at 1024. On the GPU it stays at 6–9 s, and
+  the build is bound by I/O (30.8 GB written to MinIO per table). That I/O also
+  makes the GPU times noisy (136–240 s, with no trend in the cluster count),
+  which is why 512 clusters came out fastest.
+  The build plot averages build time over the frontier points in each recall
+  band, so a band mixes cluster counts.
+* **Same search frontier, slightly better at low nprobe.** At the same cluster
+  count and nprobe the GPU-built index (trained on all 200k rows of a file;
+  the NumPy build samples 65,536) has 0.007 higher
+  recall on average, 0.02 at the points below 0.95 recall, and at most 0.06
+  (512 clusters, nprobe 1). With 50 queries recall moves ±0.01–0.02, so only
+  the low-nprobe gains stand out. At 0.95 recall that difference picks a
+  cheaper configuration: 1.30 vs 1.11 QPS.
+* **A 0.57 s floor.** Every query reads each file's IVF blob again (60–198 MB
+  per query at 128–1024 clusters; the reader keeps no index cache), so no
+  point gets above about 1.8 QPS. Past nprobe 8, latency follows the vector
+  bytes read.
 
 ---
 

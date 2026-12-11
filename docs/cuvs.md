@@ -4,7 +4,10 @@
 search and clustering (k-means, IVF-Flat, IVF-PQ, CAGRA, brute force). This
 page describes where it plugs into lakehouse-ann. **§1 (GPU index build) is
 implemented and measured** on one 4 × H100 NVL machine with cuVS 26.10
-([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine));
+([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-on-one-machine)),
+including a [cuVS Bench](https://github.com/NVIDIA/cuvs/tree/main/python/cuvs_bench)
+build and search Pareto sweep on 10M public LAION embeddings
+([§8.1](benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings));
 §2–§4 are still proposals.
 
 The short version: the index *format* stays engine- and hardware-neutral
@@ -58,6 +61,14 @@ Measured on the 50M-row rebuild ([benchmarks §8](benchmarks.md#8-gpu-index-buil
 same sample, cuVS and NumPy give the same recall; training on all rows gives
 tighter clusters (GPU nprobe 16 ≈ CPU nprobe 32). What is left of the 8-second
 index stage is the CPU-side sort, Parquet encode and zstd.
+
+On 10M LAION CLIP ViT-L/14 image embeddings (768 dims) with cuVS Bench
+([§8.1](benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings)),
+sweeping 128 to 1024 clusters per file: the GPU build is 2.4× faster at 128
+clusters and 8.9× at 1024, because NumPy k-means grows linearly with the
+cluster count while the GPU build stays I/O-bound (136–240 s for 10M rows).
+The search Pareto frontiers of the two builds match, with the GPU-built
+index a little better at low nprobe (1.30 vs 1.11 QPS at recall ≥ 0.95).
 
 What we learned about cuVS 26.10 along the way:
 
@@ -153,7 +164,8 @@ implementation of the same per-file kernel.
 
 ## Status and next steps
 
-1. GPU index build (§1): done, measured on the 50M-row rebuild.
+1. GPU index build (§1): done, measured on the 50M-row rebuild and a cuVS
+   Bench sweep on 10M LAION embeddings.
 2. IVF-PQ codes in Puffin (§2), measuring bytes, latency and recall against the
    current layout.
 3. Batched filtered scoring (§3), if batch workloads matter.

@@ -1,0 +1,14 @@
+# Datasets for the lakehouse cuVS Bench backend (lakehouse.py). Paths are
+# relative to --dataset-path; `lakehouse.py prep` writes the query and
+# ground-truth files. The base vectors are the backend's `source` (staged
+# Parquet files), written into Iceberg tables by the build step.
+
+- name: laion-10M-768-image
+  # LAION-2B-en CLIP ViT-L/14 image embeddings, first 10M rows
+  # (lance-format/laion2b-en-clip-vit-l14-10m), unit-normalized; queries are
+  # the set's published held-out image embeddings, ground truth the exact
+  # top-10 computed on the GPU (bench/pq_bench.py queries --queries image)
+  query_file: laion-10M-768-image/query.fbin
+  groundtruth_neighbors_file: laion-10M-768-image/groundtruth.neighbors.ibin
+  dims: 768
+  distance: euclidean

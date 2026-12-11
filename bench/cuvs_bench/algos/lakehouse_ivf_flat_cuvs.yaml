@@ -1,0 +1,38 @@
+# lakehouse-ann IVF over full vectors, k-means and the assignment on the GPU
+# with cuVS (write_indexed_table(gpu=True), --gpu): every row of the file
+# trains the centroids. Same Puffin index and reader as lakehouse_ivf_flat_numpy.
+#
+# Build parameters
+# ----------------
+# n_clusters   IVF clusters per data file (files of max_rows_per_file rows)
+# layout       zstd (compressed embeddings, 512-row groups) or plain
+#              (PLAIN embeddings + IFVR byte runs: ranged vector reads)
+#
+# Search parameters
+# -----------------
+# nprobe       clusters probed per data file
+#
+# Constraints
+# -----------
+# search       lakehouse.lakehouse_ivf_search: nprobe <= n_clusters / 4, the
+#              way cuvs_ivf_flat requires nprobe <= nlist. A point never probes
+#              more than a quarter of each file's clusters (nprobe 64 at 256),
+#              so its cost stays about the same across cluster counts.
+
+name: lakehouse_ivf_flat_cuvs
+gpu: true
+constraints:
+  search: lakehouse.lakehouse_ivf_search
+groups:
+  base:
+    build:
+      n_clusters: [128, 256, 512, 1024]
+      layout: [plain]
+    search:
+      nprobe: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+  test:
+    build:
+      n_clusters: [256]
+      layout: [plain]
+    search:
+      nprobe: [4, 16]
