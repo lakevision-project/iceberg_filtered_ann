@@ -15,17 +15,6 @@ k=10, batch size 1, 50 published held-out LAION image queries (image-to-image), 
 | lakehouse_ivf_flat_numpy.n_clusters512.layoutplain | 1191 | 50 | 10,000,000 | 120 | 0 | 30.8 |
 | lakehouse_ivf_flat_numpy.n_clusters1024.layoutplain | 2135 | 50 | 10,000,000 | 198 | 0 | 30.8 |
 
-## Build seconds by cluster count
-
-| n_clusters | lakehouse_ivf_flat_cuvs | lakehouse_ivf_flat_numpy |
-|---:|---:|---:|
-| 128 | 204 | 481 |
-| 256 | 205 | 718 |
-| 512 | 136 | 1191 |
-| 1024 | 240 | 2135 |
-
-NumPy / cuVS build time: 2.4x at 128, 3.5x at 256, 8.8x at 512, 8.9x at 1024.
-
 ## Search points
 
 | algorithm | n_clusters | nprobe | recall@10 | QPS | p50 ms | MB/query | requests/query |
@@ -91,9 +80,11 @@ NumPy / cuVS build time: 2.4x at 128, 3.5x at 256, 8.8x at 512, 8.9x at 1024.
 | lakehouse_ivf_flat_numpy | 1024 | 128 | 0.998 | 0.162 | 6205 | 5865 | 4687 |
 | lakehouse_ivf_flat_numpy | 1024 | 256 | 1.000 | 0.103 | 9764 | 11911 | 6286 |
 
-## Best QPS at a recall of at least
+## Average build time within recall range (s)
 
-| algorithm | 0.80 | 0.90 | 0.95 | 0.99 |
-|---|---:|---:|---:|---:|
-| lakehouse_ivf_flat_cuvs | 1.495 (n_clusters 512, nprobe 2) | 1.307 (n_clusters 512, nprobe 4) | 1.303 (n_clusters 256, nprobe 4) | 0.551 (n_clusters 256, nprobe 16) |
-| lakehouse_ivf_flat_numpy | 1.469 (n_clusters 512, nprobe 2) | 1.303 (n_clusters 512, nprobe 4) | 1.110 (n_clusters 512, nprobe 8) | 0.547 (n_clusters 1024, nprobe 32) |
+| recall | lakehouse_ivf_flat_cuvs | lakehouse_ivf_flat_numpy |
+|---|---:|---:|
+| 80–90% | 170 | 955 |
+| 90–95% | 136 | 955 |
+| 95–99% | 205 | 1033 |
+| ≥ 99% | 198 | 1096 |

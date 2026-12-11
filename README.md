@@ -114,9 +114,9 @@ python -m lakehouse_ann.write attach --catalog prod --table vec.docs --column em
 ```
 
 Both commands take `--gpu` to build the indexes with NVIDIA cuVS (`pip install -e '.[gpu]'`;
-2.7× faster on a 50M-row rebuild, 2.4–8.9× on 10M LAION embeddings at 128–1024 clusters,
-same format and the same search Pareto in a [cuVS Bench](docs/benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings)
-sweep). See [docs/cuvs.md](docs/cuvs.md).
+2.7× faster on a 50M-row rebuild and 5.1–7.0× per recall band in a
+[cuVS Bench](docs/benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings)
+sweep on 10M LAION embeddings, same format). See [docs/cuvs.md](docs/cuvs.md).
 
 The same API
 is available from Python (`lakehouse_ann.write.write_indexed_table`,

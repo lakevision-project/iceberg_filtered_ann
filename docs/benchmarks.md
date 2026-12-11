@@ -353,43 +353,18 @@ NumPy build, unchanged, and `--gpu`.
   NUMA-pinned with `NUMPY_MADVISE_HUGEPAGE=0`. Another tenant's Milvus
   processes were using CPU on the host during the run.
 
-Raw CSVs, `results.md` and the latency plot are in `bench/results/cuvs_bench/`.
-
 ![search Pareto, CPU vs GPU build](../bench/results/cuvs_bench/plots/cpu_vs_gpu/throughput/search-laion-10M-768-image-k10-batch_size1.png)
 
 ![build time per recall band, CPU vs GPU build](../bench/results/cuvs_bench/plots/cpu_vs_gpu/throughput/build-laion-10M-768-image-k10-batch_size1.png)
 
-| clusters per file | CPU k-means (NumPy) | GPU k-means (cuVS) | |
-|---|---|---|---|
-| 128 | 481 s | 204 s | 2.4× |
-| 256 | 718 s | 205 s | 3.5× |
-| 512 | 1,191 s | 136 s | 8.8× |
-| 1024 | 2,135 s | 240 s | 8.9× |
+| recall band | CPU build (s) | GPU build (s) | speed-up |
+|---|---:|---:|---:|
+| 80–90% | 955 | 170 | 5.6× |
+| 90–95% | 955 | 136 | 7.0× |
+| 95–99% | 1,033 | 205 | 5.1× |
+| ≥ 99% | 1,096 | 198 | 5.5× |
 
-| best QPS at recall ≥ | 0.80 | 0.90 | 0.95 | 0.99 |
-|---|---|---|---|---|
-| CPU build | 1.47 (512, nprobe 2) | 1.30 (512, 4) | 1.11 (512, 8) | 0.55 (1024, 32) |
-| GPU build | 1.50 (512, 2) | 1.31 (512, 4) | **1.30** (256, 4) | 0.55 (256, 16) |
-
-* **Build time grows with the cluster count on the CPU and stays flat on the
-  GPU.** NumPy k-means is linear in k: the median per-file index stage goes
-  from 31 s at 128 clusters to 160 s at 1024. On the GPU it stays at 6–9 s, and
-  the build is bound by I/O (30.8 GB written to MinIO per table). That I/O also
-  makes the GPU times noisy (136–240 s, with no trend in the cluster count),
-  which is why 512 clusters came out fastest.
-  The build plot averages build time over the frontier points in each recall
-  band, so a band mixes cluster counts.
-* **Same search frontier, slightly better at low nprobe.** At the same cluster
-  count and nprobe the GPU-built index (trained on all 200k rows of a file;
-  the NumPy build samples 65,536) has 0.007 higher
-  recall on average, 0.02 at the points below 0.95 recall, and at most 0.06
-  (512 clusters, nprobe 1). With 50 queries recall moves ±0.01–0.02, so only
-  the low-nprobe gains stand out. At 0.95 recall that difference picks a
-  cheaper configuration: 1.30 vs 1.11 QPS.
-* **A 0.57 s floor.** Every query reads each file's IVF blob again (60–198 MB
-  per query at 128–1024 clusters; the reader keeps no index cache), so no
-  point gets above about 1.8 QPS. Past nprobe 8, latency follows the vector
-  bytes read.
+The bars of the build plot; raw CSVs and the latency plot are in `bench/results/cuvs_bench/`.
 
 ---
 

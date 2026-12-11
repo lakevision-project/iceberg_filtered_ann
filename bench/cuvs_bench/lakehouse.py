@@ -355,7 +355,8 @@ def cmd_prep(a) -> None:
 
 
 def cmd_summary(a) -> None:
-    """results.md: every build and search point, and the best QPS per recall level."""
+    """results.md: every build and search point, and the build plot's table: the
+    average build time of the Pareto-frontier points in each recall band."""
     import pandas as pd
     root = os.path.join(a.dataset_path, a.dataset, "result")
     builds = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(root, "build", "*.csv")))])
@@ -369,15 +370,6 @@ def cmd_summary(a) -> None:
         lines.append(f"| {b['index_name']} | {b['time']:.0f} | {b['files']} | {b['rows']:,} | "
                      f"{(b['ivf_bytes'] + b['runs_bytes']) / 1e6:.0f} | {b['pq_bytes'] / 1e6:.0f} | "
                      f"{b['data_bytes'] / 1e9:.1f} |")
-    by_k = builds.pivot_table(index="n_clusters", columns="algo_name", values="time")
-    lines += ["", "## Build seconds by cluster count", "",
-              "| n_clusters | " + " | ".join(by_k.columns) + " |", "|---:|" + "---:|" * len(by_k.columns)]
-    for k_, row in by_k.iterrows():
-        lines.append(f"| {k_} | " + " | ".join("-" if math.isnan(v) else f"{v:.0f}" for v in row) + " |")
-    if {"lakehouse_ivf_flat_numpy", "lakehouse_ivf_flat_cuvs"} <= set(by_k.columns):
-        ratio = by_k["lakehouse_ivf_flat_numpy"] / by_k["lakehouse_ivf_flat_cuvs"]
-        lines += ["", "NumPy / cuVS build time: " + ", ".join(
-            f"{v:.1f}x at {k_}" for k_, v in ratio.items() if not math.isnan(v)) + "."]
     params = ["n_clusters", *[c for c in ("nprobe", "pq_rerank") if c in raw]]
     lines += ["", "## Search points", "", "| algorithm | " + " | ".join(params)
               + " | recall@10 | QPS | p50 ms | MB/query | requests/query |",
@@ -387,20 +379,17 @@ def cmd_summary(a) -> None:
         lines.append(f"| {r['algo_name']} | " + " | ".join(cells)
                      + f" | {r['recall']:.3f} | {r['throughput']:.3f} | {r['p50_ms']:.0f} | "
                      f"{r['total_bytes'] / 1e6:.0f} | {r['total_requests']:.0f} |")
-    levels = (0.8, 0.9, 0.95, 0.99)
-    lines += ["", "## Best QPS at a recall of at least", "",
-              "| algorithm | " + " | ".join(f"{x:.2f}" for x in levels) + " |", "|---|" + "---:|" * len(levels)]
-    for algo, g in raw.groupby("algo_name"):
-        cells = []
-        for x in levels:
-            ok = g[g["recall"] >= x]
-            if ok.empty:
-                cells.append("-")
-                continue
-            r = ok.loc[ok["throughput"].idxmax()]
-            at = ", ".join(f"{c} {int(r[c])}" for c in params if not pd.isna(r[c]))
-            cells.append(f"{r['throughput']:.3f} ({at})")
-        lines.append(f"| {algo} | " + " | ".join(cells) + " |")
+    # create_plot_build: recall bands [0.8, 0.9), [0.9, 0.95), [0.95, 0.99), [0.99, 1].
+    front = pd.concat([pd.read_csv(f) for f in sorted(glob.glob(os.path.join(root, "search", "*,throughput.csv")))])
+    build_s = builds.drop_duplicates(["algo_name", "index_name"]).set_index("index_name")["time"]
+    front["build_s"] = front["index_name"].map(build_s)
+    algos = sorted(front["algo_name"].unique())
+    bands = ((0.8, 0.9, "80–90%"), (0.9, 0.95, "90–95%"), (0.95, 0.99, "95–99%"), (0.99, math.inf, "≥ 99%"))
+    lines += ["", "## Average build time within recall range (s)", "",
+              "| recall | " + " | ".join(algos) + " |", "|---|" + "---:|" * len(algos)]
+    for lo, hi, name in bands:
+        in_band = front[(front["recall"] >= lo) & (front["recall"] < hi)].groupby("algo_name")["build_s"].mean()
+        lines.append(f"| {name} | " + " | ".join(f"{in_band[x]:.0f}" if x in in_band else "-" for x in algos) + " |")
     with open(a.out, "w") as f:
         f.write("\n".join(lines) + "\n")
     print(f"wrote {a.out}")

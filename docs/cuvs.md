@@ -64,11 +64,8 @@ index stage is the CPU-side sort, Parquet encode and zstd.
 
 On 10M LAION CLIP ViT-L/14 image embeddings (768 dims) with cuVS Bench
 ([§8.1](benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings)),
-sweeping 128 to 1024 clusters per file: the GPU build is 2.4× faster at 128
-clusters and 8.9× at 1024, because NumPy k-means grows linearly with the
-cluster count while the GPU build stays I/O-bound (136–240 s for 10M rows).
-The search Pareto frontiers of the two builds match, with the GPU-built
-index a little better at low nprobe (1.30 vs 1.11 QPS at recall ≥ 0.95).
+the GPU build is 5.1–7.0× faster in each recall band of cuVS Bench's build
+plot (80% to 99%), and the two builds have the same search Pareto frontier.
 
 What we learned about cuVS 26.10 along the way:
 
