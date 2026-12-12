@@ -104,9 +104,10 @@ storage and return the rows (i) returns at the same `nprobe`. Filters are
 planned by pyiceberg as in (i); a residual filter is scored exactly over the
 matching rows, and positional deletes are left out at load. Results carry
 only the columns cached at load. GPU memory is about the table's vector bytes,
-and the index does not see commits after its snapshot. Set an RMM pool as the
-device memory resource (see the module docstring) for single-query latency.
-Details and numbers: [cuvs.md §3](cuvs.md#3-search-on-the-gpu).
+and the index does not see commits after its snapshot. Set cudaMallocAsync
+(`rmm.mr.CudaAsyncMemoryResource`) as the device memory resource for
+single-query latency, and search from many threads through a `Batcher` (see
+the module docstring). Details and numbers: [cuvs.md §3](cuvs.md#3-search-on-the-gpu).
 
 ## Semantics
 

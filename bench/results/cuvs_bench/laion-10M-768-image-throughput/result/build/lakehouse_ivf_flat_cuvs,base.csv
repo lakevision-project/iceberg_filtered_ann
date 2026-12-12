@@ -1,5 +1,0 @@
-algo_name,index_name,time,n_clusters,layout,gpu,table,files,rows,data_bytes,ivf_bytes,runs_bytes,pq_bytes
-lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs.n_clusters128.layoutplain,204.48694490035996,128,plain,True,cuvs_bench.lakehouse_ivf_flat_cuvs_n_clusters128_layoutplain,50,10000000,30806456195,59868400,625800,0
-lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs.n_clusters256.layoutplain,204.58505461690947,256,plain,True,cuvs_bench.lakehouse_ivf_flat_cuvs_n_clusters256_layoutplain,50,10000000,30808450258,79580400,625800,0
-lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs.n_clusters512.layoutplain,135.66417154995725,512,plain,True,cuvs_bench.lakehouse_ivf_flat_cuvs_n_clusters512_layoutplain,50,10000000,30809844778,119004400,625800,0
-lakehouse_ivf_flat_cuvs,lakehouse_ivf_flat_cuvs.n_clusters1024.layoutplain,240.48280086088926,1024,plain,True,cuvs_bench.lakehouse_ivf_flat_cuvs_n_clusters1024_layoutplain,50,10000000,30810830965,197852400,625800,0

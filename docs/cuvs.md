@@ -8,8 +8,9 @@ with cuVS 26.10 ([benchmarks §8](benchmarks.md#8-gpu-index-build-cuvs-50m-rows-
 including [cuVS Bench](https://github.com/NVIDIA/cuvs/tree/main/python/cuvs_bench)
 sweeps on 10M public LAION embeddings: build and search Pareto
 ([§8.1](benchmarks.md#81-build-and-search-pareto-with-cuvs-bench-10m-laion-image-embeddings))
-and GPU search in latency and throughput modes
-([§9](benchmarks.md#9-vector-search-on-the-gpu-cuvs-10m-laion-image-embeddings));
+and the GPU pipeline (GPU build and search) against the CPU pipeline in
+latency and throughput modes
+([§9](benchmarks.md#9-cpu-vs-gpu-pipeline-cuvs-10m-laion-image-embeddings));
 §2 and §4 are still proposals.
 
 The short version: the index *format* stays engine- and hardware-neutral
@@ -133,19 +134,26 @@ returns at the same `nprobe`, and queries read no object storage.
   Positional deletes are left out at load.
 * **Streams**: a single query is one small cuVS search per file. It is bound
   by launching those searches, not by the GPU. Spreading the files over 8 CUDA
-  streams cuts a query on 50 files from 26 ms to 7 ms. This needs an RMM pool
-  as the device memory resource, as cuVS Bench sets, because `cudaFree`
-  serializes the streams. Large batches run on one stream, since overlapping
-  searches that each fill the GPU is slower.
-* **Threads don't add throughput**: QPS falls with every extra Python thread,
-  also with a single stream per thread, so batching is how to get more
-  queries per second.
+  streams cuts a query on 50 files from 26 ms to 5–7 ms. This needs a
+  stream-ordered device memory resource, because `cudaFree` serializes the
+  streams: cudaMallocAsync (`rmm.mr.CudaAsyncMemoryResource`). The RMM pool
+  cuVS Bench sets overlaps them too, but keeps a free list per stream, and
+  every search slows down once many threads' streams have searched. Large
+  batches run on one stream, since overlapping searches that each fill the
+  GPU is slower.
+* **Threads take turns**: a search holds the GIL, so QPS falls with every
+  extra thread that searches on its own (about 170 at one thread, 33–77 at
+  2–16). `gpu_search.Batcher` gathers the queries that concurrent callers are
+  waiting on into one `search_batch`, as cuVS's C++ dynamic batching does:
+  16 threads sending one query at a time then reach 610–750 QPS.
 
 In cuVS Bench's latency and throughput modes on 10M LAION embeddings
-([benchmarks §9](benchmarks.md#9-vector-search-on-the-gpu-cuvs-10m-laion-image-embeddings)),
-with the same recall at every point, a query takes 7 ms on the GPU against
-0.7–4.6 s for the CPU reader, which reads object storage (99–638× per recall
-band). At batch size 10, throughput is 825–1,192 QPS on the GPU against 0.31–1.36 for the CPU reader (878–2,696× per recall band).
+([benchmarks §9](benchmarks.md#9-cpu-vs-gpu-pipeline-cuvs-10m-laion-image-embeddings)),
+the GPU pipeline (cuVS build, then this search) answers a query in 5.4–5.7 ms
+against 0.7–3.7 s for the CPU pipeline (NumPy build, then `vector_search` on
+object storage), 146–662× per recall band. With 16 concurrent callers it
+serves 613–754 QPS against 0.36–1.75 (432–1,693×), and it builds 3.7–6.5×
+faster, its 23–26 s load into GPU memory included.
 
 More cuVS 26.10 findings, from this part:
 
@@ -153,7 +161,8 @@ More cuVS 26.10 findings, from this part:
   casts the Python `int` object rather than its value to `cudaStream_t`, and
   the next search crashes. `GpuIndex` sets the stream with the C API's
   `cuvsStreamSet` instead.
-* `ivf_flat.search` holds the GIL for the whole call.
+* `ivf_flat.search` holds the GIL for the whole call, so threads that search at
+  once take turns (`Batcher` above works around it).
 
 ## 4. CAGRA as an alternative per-file index
 
@@ -190,7 +199,7 @@ implementation of the same per-file kernel.
    and how filtered search holds up at 0.1–1% selectivity.
 5. Searching a batch of queries across many small indexes in one launch, each
    with its own filter bitset. Per-file calls cost about 0.1 ms each to launch,
-   which is most of a single query's 7 ms on 50 files.
+   which is most of a single query's 5–6 ms on 50 files.
 6. `Resources(stream=ptr)` in Python should cast the pointer value
    (`<cudaStream_t><uintptr_t>stream`); today it passes the `int` object's
    address. And could `ivf_flat.search` release the GIL while it runs?

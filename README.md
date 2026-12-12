@@ -85,9 +85,9 @@ semantics (what is pushed down, `k` vs `LIMIT`, time travel, deletes) are covere
 
 With a GPU, a table that fits in its memory can also be searched from there
 (`lakehouse_ann.gpu_search.GpuIndex`, cuVS IVF-Flat over the same per-file
-indexes, same results as (i)): 7 ms per query on 10M LAION embeddings, 99–638×
-faster than reading object storage, in a
-[cuVS Bench](docs/benchmarks.md#9-vector-search-on-the-gpu-cuvs-10m-laion-image-embeddings)
+indexes, same results as (i)): 5–6 ms per query on 10M LAION embeddings, 146–662×
+faster than the CPU pipeline that reads object storage, in a
+[cuVS Bench](docs/benchmarks.md#9-cpu-vs-gpu-pipeline-cuvs-10m-laion-image-embeddings)
 sweep. See [docs/querying.md](docs/querying.md#on-the-gpu-the-table-in-gpu-memory).
 
 ## Writing an indexed table

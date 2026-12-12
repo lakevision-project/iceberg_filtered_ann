@@ -17,8 +17,9 @@ Elasticsearch backends plug in:
           every query (a batch is its queries one after another); each point
           also records the bytes and requests a query makes.
           `search: gpu`: lakehouse_ann.gpu_search.GpuIndex, the table loaded
-          into GPU memory once (load time reported apart), one search_batch
-          per batch.
+          into GPU memory once (counted in the build time), one search_batch
+          per batch; with `dynamic_batching: true`, a Batcher merges the
+          batches of concurrent threads into one search_batch.
           Both run cuVS Bench's search loop (_run): -m latency times batches
           on one thread; -m throughput runs -t threads that pipeline batches
           and reports queries over the end-to-end time. Latency is the time
@@ -38,8 +39,8 @@ backend's own settings (catalog, object store, staged source files) come from
         --algorithms lakehouse_ivf_flat_cuvs --groups base -k 10 -bs 1 -m latency --build --search
     python bench/cuvs_bench/lakehouse.py run --backend-config backend.yaml \\
         --dataset laion-10M-768-image-throughput --dataset-path /data/cuvs_bench \\
-        --algorithms lakehouse_ivf_flat_cuvs_gpu_search --groups base -k 10 -bs 10 \\
-        -m throughput -t 1:8 --search
+        --algorithms lakehouse_ivf_flat_cuvs_gpu_search --groups base -k 10 -bs 1 \\
+        -m throughput -t 1:16 --build --search
     python bench/cuvs_bench/lakehouse.py plot --dataset laion-10M-768-image \\
         --dataset-path /data/cuvs_bench --output-filepath plots -k 10 -bs 1 --mode throughput
     python bench/cuvs_bench/lakehouse.py summary --dataset laion-10M-768-image \\
