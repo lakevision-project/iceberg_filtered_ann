@@ -1,0 +1,5 @@
+# GPU index build with cuVS (CUDA 13). Same as: pip install -e ".[gpu]"
+# For CUDA 12 use cuvs-cu12 and cupy-cuda12x instead.
+-r requirements.txt
+cuvs-cu13==26.10.0
+cupy-cuda13x==14.2.0

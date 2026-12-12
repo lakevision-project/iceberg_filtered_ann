@@ -1,0 +1,37 @@
+{
+ "setup": {
+  "files": 250,
+  "cpus": 40,
+  "gpus": 1,
+  "cpus_per_task": 2,
+  "n_clusters": 256,
+  "row_group_size": 512,
+  "nprobe": 32,
+  "queries": 20,
+  "dim": 384
+ },
+ "cpu": {
+  "wall_s": 484.9,
+  "files": 250,
+  "median_per_file": {
+   "read_s": 1.0,
+   "index_s": 32.0,
+   "upload_s": 0.0
+  },
+  "recall_at_10": 0.965,
+  "min_recall": 0.8,
+  "query_s_median": 35.22
+ },
+ "gpu": {
+  "wall_s": 179.6,
+  "files": 250,
+  "median_per_file": {
+   "read_s": 1.0,
+   "index_s": 8.0,
+   "upload_s": 0.0
+  },
+  "recall_at_10": 0.98,
+  "min_recall": 0.9,
+  "query_s_median": 37.2
+ }
+}

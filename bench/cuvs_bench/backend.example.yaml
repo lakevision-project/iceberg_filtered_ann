@@ -1,0 +1,9 @@
+# --backend-config for `lakehouse.py run`: cuVS Bench passes every key but
+# `backend` to the lakehouse config loader.
+backend: lakehouse
+catalog_db: /data/laion/cat.db                 # SQLite file of the Iceberg catalog
+warehouse: s3://lakehouse/laion
+s3_endpoint: http://127.0.0.1:9000             # MinIO; credentials from AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+source: /data/laion/10m/corpus/*.parquet       # staged rows (id, embedding), e.g. from bench/laion_prep.py
+namespace: cuvs_bench                          # tables are <namespace>.<index name>
+build_workers: 4                               # write_indexed_table(max_workers=...)
